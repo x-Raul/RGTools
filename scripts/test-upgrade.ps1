@@ -5,7 +5,21 @@ param([Parameter(Mandatory)][string]$Installer)
 $ErrorActionPreference = "Stop"
 if (-not $env:GITHUB_ACTIONS) { throw "Solo en GitHub Actions: tocaria la app instalada en este PC." }
 
-function Assert($ok, $what) { if (-not $ok) { throw "FALLO: $what" }; Write-Host "ok  $what" }
+# Los fallos se juntan y salen como avisos en el resumen de la ejecucion.
+$script:fails = 0
+function Note($text) { Write-Host ("::error::" + ($text -replace "`r?`n", "%0A")) }
+trap { Note "Error en la linea $($_.InvocationInfo.ScriptLineNumber): $_"; exit 1 }
+function State {
+    $files = Get-ChildItem $old, $new, "$env:APPDATA\MusicRG", "$env:APPDATA\RG Tools" -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object FullName
+    $links = $menu, $desk | ForEach-Object { if (Test-Path $_) { "$_ -> $(Target $_)" } else { "$_ (no existe)" } }
+    $reg = (Get-ItemProperty $run -ErrorAction SilentlyContinue).MusicRG
+    (@($files) + $links + "Run: $reg") -join "`n"
+}
+function Assert($ok, $what) {
+    if ($ok) { Write-Host "ok  $what"; return }
+    $script:fails++
+    Note "FALLO: $what`n$(State)"
+}
 function Target($lnk) { (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath }
 function Setup($exe, $argList) {
     $p = Start-Process $exe -ArgumentList $argList -PassThru
@@ -59,4 +73,5 @@ Assert ((Test-Path "$new\musicrg.exe") -and -not (Test-Path $old)) "otra actuali
 Setup "$new\uninstall.exe" "/S"
 for ($i = 0; $i -lt 40 -and (Test-Path "$new\musicrg.exe"); $i++) { Start-Sleep -Milliseconds 500 }
 Assert (-not (Test-Path "$new\musicrg.exe") -and -not (Test-Path $menu)) "se desinstala"
+if ($script:fails) { exit 1 }
 Write-Host "Todo bien."

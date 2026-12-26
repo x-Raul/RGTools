@@ -107,7 +107,7 @@ Var RgOldDir
   ${EndIf}
 
   ; La app antigua deja de salir en "Aplicaciones instaladas".
-  DeleteRegKey SHCTX "${WINDOWSUNINSTKEY}\${RG_OLD}"
+  DeleteRegKey SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${RG_OLD}"
   DeleteRegKey SHCTX "${MANUKEY}\${RG_OLD}"
 !macroend
 

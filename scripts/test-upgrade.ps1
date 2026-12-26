@@ -50,6 +50,7 @@ foreach ($case in @(@("4.1.4", "$env:LOCALAPPDATA\MusicRG"), @("4.1.5", $new))) 
     Set-Content "$old\search.idx" "indice $ver"
     Set-Content "$old\logs\rgtools.log" "registro"
     Set-Content "$cfg\settings.json" '{ "widget_offset": 200 }'
+    if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
     Set-ItemProperty $run MusicRG "`"$old\musicrg.exe`" --autostart"
     $dll = [W.K]::LoadLibraryExW("$old\musicrg_tap.dll", [IntPtr]::Zero, 1)
     Assert ($dll -ne [IntPtr]::Zero) "la DLL de la $ver esta cargada"

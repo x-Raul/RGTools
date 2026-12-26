@@ -71,7 +71,7 @@ Assert (-not (Test-Path $old) -and -not (Test-Path "$env:APPDATA\MusicRG")) "no 
 Setup $Installer "/S /UPDATE"
 Assert ((Test-Path "$new\musicrg.exe") -and -not (Test-Path $old)) "otra actualizacion se queda en RG Tools"
 Setup "$new\uninstall.exe" "/S"
-for ($i = 0; $i -lt 40 -and (Test-Path "$new\musicrg.exe"); $i++) { Start-Sleep -Milliseconds 500 }
+for ($i = 0; $i -lt 40 -and ((Test-Path "$new\musicrg.exe") -or (Test-Path $menu)); $i++) { Start-Sleep -Milliseconds 500 }
 Assert (-not (Test-Path "$new\musicrg.exe") -and -not (Test-Path $menu)) "se desinstala"
 if ($script:fails) { exit 1 }
 Write-Host "Todo bien."

@@ -44,7 +44,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::settings::{self, accent, Accent, Player, Settings, TaskbarStyle, TimerMode, WidgetStyle, FREE_OPTIONS, SCREEN_MINUTES, SEARCH_MINUTES};
+use crate::settings::{self, accent, Accent, Meters, Player, Settings, TaskbarStyle, TimerMode, WidgetStyle, FREE_OPTIONS, SCREEN_MINUTES, SEARCH_MINUTES};
 use crate::timer::{self, Global, Res};
 
 /// Lo que se puede cambiar desde la ventana.
@@ -82,6 +82,8 @@ pub enum Change {
     /// "Free memory when idle" (como en `FREE_OPTIONS`).
     FreeIdle(Option<u32>),
     Taskbar(TaskbarStyle),
+    /// Medidores de CPU y RAM en la barra de tareas.
+    Meters(Meters),
     /// Estilo del widget y de la barra del reproductor.
     Style(WidgetStyle),
     /// Color de acento de toda la app.
@@ -433,6 +435,8 @@ enum Pick {
     Screen,
     /// Fondo de la barra de tareas de Windows.
     Taskbar,
+    /// Medidores de CPU y RAM en la barra de tareas.
+    Meters,
     /// Estilo del widget (clásico, dinámico, Pro).
     Style,
     /// Color de acento: muestras de color en vez de rótulos.
@@ -441,12 +445,13 @@ enum Pick {
     FreeIdle,
 }
 
-const PICKS: [Pick; 8] = [
+const PICKS: [Pick; 9] = [
     Pick::Timer,
     Pick::Awake,
     Pick::Player,
     Pick::Screen,
     Pick::Taskbar,
+    Pick::Meters,
     Pick::Style,
     Pick::Accent,
     Pick::FreeIdle,
@@ -459,6 +464,8 @@ impl Pick {
             Self::Player => &["Apple", "Spotify", "YT Music", "Custom", "Off"],
             Self::Screen => &["Off", "5 min", "10 min", "15 min", "30 min", "60 min"],
             Self::Taskbar => &["Windows", "Clear", "Blur"],
+            // En el orden de `Meters::ALL`.
+            Self::Meters => &["Off", "CPU", "RAM", "Both"],
             Self::Style => &["Classic", "Dynamic", "Pro"],
             // Los de `SEARCH_MINUTES`.
             Self::Awake => &["Always", "5 min", "10 min", "15 min", "30 min", "60 min"],
@@ -475,6 +482,7 @@ const ITEMS: &[Item] = &[
     Item::Gauge,
     Item::Choice(Pick::Timer, "Timer resolution 0.5 ms", IC_TIMER),
     Item::Toggle(Key::Global, "Apply to games", IC_GAMES),
+    Item::Choice(Pick::Meters, "CPU and RAM on the taskbar", IC_MEMORY),
     Item::Page(Tab::Music),
     Item::Choice(Pick::Player, "Music service", IC_MUSIC),
     Item::UrlField,
@@ -1241,6 +1249,7 @@ impl Ui {
             // Minutos puestos a mano en el JSON: se marca el más cercano.
             Pick::Screen => settings::nearest_screen_minutes(self.vals.screen_minutes) + 1,
             Pick::Taskbar => TaskbarStyle::ALL.iter().position(|t| *t == self.vals.prefs.taskbar).unwrap_or(0),
+            Pick::Meters => Meters::ALL.iter().position(|m| *m == self.vals.prefs.meters).unwrap_or(0),
             Pick::Awake => settings::nearest_search_minutes(self.vals.search_minutes),
             Pick::FreeIdle => settings::nearest_free_option(self.vals.free_minutes),
             Pick::Style => WidgetStyle::ALL.iter().position(|w| *w == self.vals.prefs.style).unwrap_or(0),
@@ -1291,6 +1300,11 @@ impl Ui {
                 let style = TaskbarStyle::ALL[i];
                 self.vals.prefs.taskbar = style;
                 (self.hooks.write)(Change::Taskbar(style));
+            }
+            Pick::Meters => {
+                let meters = Meters::ALL[i];
+                self.vals.prefs.meters = meters;
+                (self.hooks.write)(Change::Meters(meters));
             }
             Pick::Style => {
                 let style = WidgetStyle::ALL[i];
@@ -1465,7 +1479,7 @@ impl Ui {
     fn choice_lit(&self, pick: Pick) -> f32 {
         let cur = self.choice(pick);
         let on = match pick {
-            Pick::Timer | Pick::Screen | Pick::Taskbar | Pick::Style | Pick::FreeIdle => cur != 0,
+            Pick::Timer | Pick::Screen | Pick::Taskbar | Pick::Meters | Pick::Style | Pick::FreeIdle => cur != 0,
             Pick::Player => cur != Player::ALL.len() - 1,
             // No tiene "Off": siempre hay un acento.
             Pick::Accent | Pick::Awake => true,
@@ -2381,6 +2395,8 @@ impl Ui {
             (Pick::Taskbar, 0) => "As Windows paints it".into(),
             (Pick::Taskbar, 1) => "No background behind the icons; no CPU used".into(),
             (Pick::Taskbar, _) => "Frosted glass: what's behind, blurred; no CPU used".into(),
+            (Pick::Meters, 0) => "Nothing is measured".into(),
+            (Pick::Meters, _) => "Next to the clock; click them for Task Manager".into(),
             (Pick::Awake, 0) => "Always in memory, ready from the moment RG starts".into(),
             (Pick::Awake, _) => format!("Stays in memory {} min after you close it", self.vals.search_minutes),
             (Pick::FreeIdle, 0) => "The player stays in memory when you close it".into(),
@@ -2965,7 +2981,7 @@ mod tests {
                     assert_eq!(visible(i, view), mine && (custom || !field), "elemento {i}");
                     assert_eq!(b - t > 0.5, visible(i, view), "elemento {i}");
                 }
-                assert!(h < 480.0, "{tab:?}: alto {h}");
+                assert!(h < 490.0, "{tab:?}: alto {h}");
             }
         }
         assert!(tab_of(0).is_none() && tab_of(ITEMS.len() - 1).is_none());

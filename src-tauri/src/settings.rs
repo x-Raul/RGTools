@@ -54,6 +54,37 @@ impl TaskbarStyle {
     }
 }
 
+/// Medidores sobre la barra de tareas (`overlay/stats.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Meters {
+    #[default]
+    Off,
+    Cpu,
+    Ram,
+    Both,
+}
+
+impl Meters {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Cpu, Self::Ram, Self::Both];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Cpu => "cpu",
+            Self::Ram => "ram",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn cpu(self) -> bool {
+        matches!(self, Self::Cpu | Self::Both)
+    }
+
+    pub fn ram(self) -> bool {
+        matches!(self, Self::Ram | Self::Both)
+    }
+}
+
 /// Posición en `WidgetStyle::ALL` del estilo elegido.
 static ACTIVE_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
@@ -314,6 +345,8 @@ pub struct Settings {
     pub on_top: bool,
     /// Fondo de la barra de tareas de Windows.
     pub taskbar: TaskbarStyle,
+    /// CPU y RAM junto al área de notificación.
+    pub meters: Meters,
     pub timer: TimerMode,
     pub player: Player,
     /// Espacio en el Explorador abre Quick Look.
@@ -340,6 +373,7 @@ impl Default for Settings {
             screen_care: false,
             on_top: false,
             taskbar: TaskbarStyle::Off,
+            meters: Meters::Off,
             timer: TimerMode::Off,
             player: Player::AppleMusic,
             quicklook_explorer: true,
@@ -646,6 +680,7 @@ fn from_json(v: &Value) -> Settings {
         .as_str()
         .and_then(|s| TaskbarStyle::ALL.into_iter().find(|t| t.key() == s))
         .unwrap_or(d.taskbar);
+    let meters = v["meters"].as_str().and_then(|s| Meters::ALL.into_iter().find(|m| m.key() == s)).unwrap_or(d.meters);
     // Sin `widget_style` (versiones de antes), lo dice la casilla vieja.
     let style = match v["widget_style"].as_str().and_then(|s| WidgetStyle::ALL.into_iter().find(|w| w.key() == s)) {
         Some(w) => w,
@@ -672,6 +707,7 @@ fn from_json(v: &Value) -> Settings {
         screen_care: flag("screen_care", d.screen_care),
         on_top: flag("always_on_top", d.on_top),
         taskbar,
+        meters,
         timer,
         player,
         quicklook_explorer: flag("quicklook_explorer", d.quicklook_explorer),
@@ -708,6 +744,7 @@ pub fn save(dir: &std::path::Path, s: Settings) {
         v["screen_care"] = json!(s.screen_care);
         v["always_on_top"] = json!(s.on_top);
         v["taskbar_style"] = json!(s.taskbar.key());
+        v["meters"] = json!(s.meters.key());
         v["timer_mode"] = json!(s.timer.key());
         v["player"] = json!(s.player.key());
         v["quicklook_explorer"] = json!(s.quicklook_explorer);
@@ -792,7 +829,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        clean_url, css_hex, from_json, minutes_from_json, Accent, Player, Settings, TaskbarStyle, TimerMode, WidgetStyle,
+        clean_url, css_hex, from_json, minutes_from_json, Accent, Meters, Player, Settings, TaskbarStyle, TimerMode, WidgetStyle,
         SCREEN_OFF_DEFAULT,
     };
 
@@ -817,7 +854,7 @@ mod tests {
             "widget": false, "caps_lock_toast": false, "other_apps": false,
             "flat_bars": true, "song_bars": true, "glow": false, "dynamic_style": false, "keep_awake": true, "screen_care": true,
             "always_on_top": true, "taskbar_style": "blur", "timer_mode": "auto",
-            "player": "off",
+            "player": "off", "meters": "both",
         });
         let s = from_json(&v);
         assert!(
@@ -825,6 +862,7 @@ mod tests {
         );
         assert_eq!(s.style, WidgetStyle::Classic);
         assert_eq!(s.taskbar, TaskbarStyle::Blur);
+        assert_eq!(s.meters, Meters::Both);
         assert_eq!(s.timer, TimerMode::Always);
         assert_eq!(s.player, Player::Off);
     }

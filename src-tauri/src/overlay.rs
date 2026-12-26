@@ -3,6 +3,7 @@
 //!   artista y barras que siguen el audio real). Muestra MusicRG y, si
 //!   MusicRG no está sonando, lo que suene en otra app (ver media.rs).
 //! - Aviso de Bloq Mayús activado / desactivado.
+//! - Medidores de CPU y RAM (ver `stats`).
 //!
 //! Todo vive en un hilo propio con su bucle de mensajes Win32 y Direct2D por
 //! software sobre ventanas *layered*: sin otro WebView, sin GPU y sin
@@ -13,6 +14,8 @@
 //! DirectWrite. Su única condición es la misma para todas: llamarlas desde el
 //! hilo `rg-overlay` (COM iniciado allí), con los handles y objetos COM que
 //! posee `State`, que viven tanto como el bucle de mensajes.
+
+mod stats;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -43,7 +46,7 @@ use crate::art;
 use crate::audio::{Capture, Levels, Source, BANDS};
 use crate::lock::lock;
 use crate::media;
-use crate::settings::{Accent, WidgetStyle};
+use crate::settings::{Accent, Meters, WidgetStyle};
 
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct NowPlaying {
@@ -79,6 +82,7 @@ enum Cmd {
     Flat(bool),
     Art(String, Vec<u8>, u32),
     Style(WidgetStyle),
+    Meters(Meters),
     Accent,
     /// Volumen de Windows tras girar la rueda (0-1), para enseñarlo.
     Volume(f32),
@@ -144,6 +148,10 @@ impl Overlay {
     pub fn set_style(&self, style: WidgetStyle) {
         post(Cmd::Style(style));
     }
+    /// Medidores de CPU y RAM junto al área de notificación.
+    pub fn set_meters(&self, m: Meters) {
+        post(Cmd::Meters(m));
+    }
     /// Mostrar también lo que suena en otras apps cuando MusicRG está parada.
     pub fn set_others(&self, on: bool) {
         post(Cmd::Others(on));
@@ -203,10 +211,12 @@ unsafe fn thread_main(widget_on: bool, caps_on: bool, others_on: bool, on_click:
     };
     let Some(gfx) = Gfx::new() else { return };
     let (Some(widget), Some(osd)) = (Widget::new(wh, &gfx), Osd::new(oh, &gfx)) else { return };
+    let Some(stats) = stats::Stats::new(hinst.into(), &gfx) else { return };
     ON_CLICK.with(|c| *c.borrow_mut() = Some(on_click));
     let mut st = State {
         widget,
         osd,
+        stats,
         gfx,
         capture: Capture::default(),
         theme: Theme::read(),
@@ -358,6 +368,7 @@ struct State {
     gfx: Gfx,
     widget: Widget,
     osd: Osd,
+    stats: stats::Stats,
     capture: Capture,
     theme: Theme,
     widget_on: bool,
@@ -460,6 +471,7 @@ impl State {
                 }
                 self.theme = Theme::read();
                 self.widget.relayout = true;
+                self.stats.refresh(&self.gfx, &self.theme, self.widget_on);
             }
             _ => {}
         }
@@ -543,6 +555,7 @@ impl State {
                     self.widget.set_art(&url, &px, size);
                 }
                 Cmd::Style(style) => self.widget.set_style(style),
+                Cmd::Meters(m) => self.stats.set(m, &self.gfx, &self.theme, self.widget_on),
                 Cmd::Accent => {
                     self.theme = Theme::read();
                     self.widget.dirty = true;
@@ -555,6 +568,8 @@ impl State {
                 Cmd::DemoOsd(on) => self.osd.show(&self.gfx, &self.theme, on),
             }
         }
+        // Por si cambió el acento; si no, no pinta nada.
+        self.stats.refresh(&self.gfx, &self.theme, self.widget_on);
     }
 
     unsafe fn set_caps(&mut self, on: bool) {
@@ -1013,6 +1028,29 @@ unsafe fn taskbar() -> Option<Taskbar> {
     }
     let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
     Some(Taskbar { hwnd, rect, work: mi.rcWork, scale })
+}
+
+/// Borde izquierdo del área de notificación.
+unsafe fn tray_left(tb: &Taskbar) -> i32 {
+    FindWindowExW(Some(tb.hwnd), None, w!("TrayNotifyWnd"), None)
+        .ok()
+        .and_then(|t| {
+            let mut r = RECT::default();
+            GetWindowRect(t, &raw mut r).ok().map(|()| r.left)
+        })
+        .unwrap_or(tb.rect.right - (320.0 * tb.scale) as i32)
+}
+
+/// Vuelve a poner una ventana encima de la barra de tareas.
+///
+/// Ser "propiedad" de la barra no basta: al salir de una pantalla completa,
+/// Explorer sube la barra al frente de las ventanas siempre encima y la
+/// nuestra se queda detrás, invisible, hasta que algo la vuelve a subir.
+unsafe fn raise(hwnd: HWND, taskbar: HWND) {
+    if !above(hwnd, taskbar) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    }
 }
 
 /// Juego, vídeo o presentación a pantalla completa: mejor no pintar encima.
@@ -1479,14 +1517,7 @@ impl Widget {
         let left_aligned = reg_dword(ADVANCED, w!("TaskbarAl")) == Some(0);
         let x = if left_aligned {
             // Iconos a la izquierda: el widget va junto al área de notificación.
-            let tray = FindWindowExW(Some(tb.hwnd), None, w!("TrayNotifyWnd"), None)
-                .ok()
-                .and_then(|t| {
-                    let mut r = RECT::default();
-                    GetWindowRect(t, &raw mut r).ok().map(|()| r.left)
-                })
-                .unwrap_or(tb.rect.right - (320.0 * s) as i32);
-            tray - w - (8.0 * s) as i32
+            tray_left(&tb) - w - (8.0 * s) as i32
         } else {
             // Iconos centrados: hueco libre a la izquierda. Si el botón de
             // Widgets (el tiempo) está activado, se deja su sitio.
@@ -1504,32 +1535,12 @@ impl Widget {
             self.owner = tb.hwnd;
         }
         if !self.blocked && IsWindowVisible(self.surf.hwnd).as_bool() {
-            self.raise(tb.hwnd);
+            raise(self.surf.hwnd, tb.hwnd);
         }
         self.relayout = false;
         // Solo se repinta si algo cambió: con la barra quieta, cero trabajo.
         self.dirty |= changed;
         true
-    }
-
-    /// Vuelve a poner el widget encima de la barra de tareas.
-    ///
-    /// Ser "propiedad" de la barra no basta: al salir de una pantalla
-    /// completa, Explorer sube la barra al frente de las ventanas siempre
-    /// encima y el widget se queda detrás, invisible, hasta que algo lo vuelve
-    /// a subir.
-    unsafe fn raise(&self, taskbar: HWND) {
-        if !above(self.surf.hwnd, taskbar) {
-            let _ = SetWindowPos(
-                self.surf.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-        }
     }
 
     /// Un fotograma. Devuelve `true` cuando el widget acaba de esconderse del todo.
@@ -1648,7 +1659,7 @@ impl Widget {
         if !IsWindowVisible(self.surf.hwnd).as_bool() {
             let _ = ShowWindow(self.surf.hwnd, SW_SHOWNOACTIVATE);
             if !self.owner.is_invalid() {
-                self.raise(self.owner);
+                raise(self.surf.hwnd, self.owner);
             }
         }
         false

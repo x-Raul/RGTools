@@ -245,6 +245,7 @@ fn apply_settings(app: &AppHandle, prefs: Settings) {
     app.state::<Header>().set_others(prefs.others);
     overlay.set_flat(prefs.flat);
     overlay.set_style(prefs.style);
+    overlay.set_meters(prefs.meters);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.eval(format!("window.__rg&&window.__rg.setDynamic('{}')", prefs.style.key()));
     }
@@ -339,6 +340,10 @@ pub fn open_settings(app: &AppHandle) {
                 }
                 Change::Taskbar(style) => {
                     prefs.taskbar = style;
+                    apply_settings(&writer, prefs);
+                }
+                Change::Meters(meters) => {
+                    prefs.meters = meters;
                     apply_settings(&writer, prefs);
                 }
                 Change::Style(style) => {

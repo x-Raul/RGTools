@@ -7,6 +7,7 @@ mod autostart;
 mod awake;
 mod bars;
 mod browser_tab;
+mod dev_clean;
 mod swell;
 mod lock;
 mod log;

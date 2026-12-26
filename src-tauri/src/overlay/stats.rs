@@ -10,8 +10,12 @@
 //!
 //! Las `unsafe fn` tienen la misma condición que las de `overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
@@ -19,6 +23,7 @@ use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTI
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -30,6 +35,15 @@ use crate::search::fixed_drives;
 use crate::settings::Meters;
 
 const T_SAMPLE: usize = 1;
+/// Un clic en la RAM espera a ver si es doble.
+const T_CLICK: usize = 2;
+/// Fotogramas del barrido de la limpieza, solo mientras dura.
+const T_SWEEP: usize = 3;
+const FRAME: u32 = 16;
+/// Lo que dura el barrido entero (s).
+const SWEEP: f32 = 2.6;
+/// Cuándo (0-1) acaba de pasar la luz: ahí se lee la RAM que queda.
+const SWEPT: f32 = 0.47;
 /// Entre lecturas, y cuánto puede retrasarlas Windows para agruparlas.
 const EVERY: u32 = 2000;
 const SLACK: u32 = 500;
@@ -187,6 +201,66 @@ enum Pill {
     Disk,
 }
 
+/// Limpieza en marcha: una franja de luz borra el número de la RAM, sale lo que
+/// se ha liberado y vuelve el número nuevo.
+struct Sweep {
+    at: Instant,
+    /// La RAM antes de limpiar.
+    from: (u32, u32),
+    /// Ya se leyó la de después.
+    read: bool,
+}
+
+/// Lo que se ve del barrido en un momento.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SweepPose {
+    /// Por dónde va la luz, de 0 (izquierda) a 1 (ya fuera por la derecha).
+    beam: f32,
+    /// Opacidad de lo liberado y del número nuevo.
+    freed: f32,
+    new: f32,
+    /// Lo que ha bajado el anillo (0-1).
+    drop: f32,
+}
+
+impl SweepPose {
+    /// `t`: 0-1.
+    fn at(t: f32) -> Self {
+        let seg = |a: f32, b: f32| ((t - a) / (b - a)).clamp(0.0, 1.0);
+        let x = seg(0.02, SWEPT);
+        let beam = if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (2.0 - 2.0 * x).powi(3) / 2.0 };
+        Self {
+            beam,
+            freed: seg(0.49, 0.55).min(1.0 - seg(0.79, 0.85)),
+            new: seg(0.86, 0.93),
+            drop: 1.0 - (1.0 - seg(0.49, 0.75)).powi(3),
+        }
+    }
+}
+
+/// "−1.6 GB", o "Clean" si la RAM no ha bajado.
+fn freed_text(from: u32, to: u32) -> String {
+    match from.saturating_sub(to) {
+        0 => "Clean".into(),
+        gb => format!("\u{2212}{}.{} GB", gb / 10, gb % 10),
+    }
+}
+
+/// Si Windows tiene puestas las animaciones.
+fn animations() -> bool {
+    let mut on = windows::core::BOOL(1);
+    // SAFETY: `on` es local y es lo que rellena `SPI_GETCLIENTAREAANIMATION`.
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    on.as_bool()
+}
+
 /// Todo lo que decide qué se ve: si no cambia, no se repinta.
 #[derive(Clone, PartialEq, Debug)]
 struct Look {
@@ -223,6 +297,7 @@ pub(super) struct Stats {
     listening: bool,
     screen_off: bool,
     locked: bool,
+    sweep: Option<Sweep>,
 }
 
 impl Stats {
@@ -230,6 +305,7 @@ impl Stats {
     pub(super) unsafe fn new(hinst: HINSTANCE, gfx: &Gfx) -> Option<Self> {
         let class = w!("MusicRGStats");
         RegisterClassW(&WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             lpszClassName: class,
@@ -259,6 +335,7 @@ impl Stats {
             listening: false,
             screen_off: false,
             locked: false,
+            sweep: None,
         })
     }
 
@@ -295,6 +372,39 @@ impl Stats {
         }
     }
 
+    /// Empieza el barrido. Sin animaciones en Windows, va directo a lo
+    /// liberado.
+    unsafe fn sweep(&mut self) {
+        let skip = if animations() { 0.0 } else { SWEEP * SWEPT };
+        let now = Instant::now();
+        let at = now.checked_sub(std::time::Duration::from_secs_f32(skip)).unwrap_or(now);
+        self.sweep = Some(Sweep { at, from: self.ram, read: false });
+        SetTimer(Some(self.surf.hwnd), T_SWEEP, FRAME, None);
+    }
+
+    /// Un fotograma del barrido.
+    unsafe fn sweep_frame(&mut self, gfx: &Gfx, theme: &Theme) {
+        let hidden = self.look.is_none();
+        if let Some(sw) = &mut self.sweep {
+            let t = sw.at.elapsed().as_secs_f32() / SWEEP;
+            if t >= SWEPT && !sw.read {
+                sw.read = true;
+                self.ram = memory().unwrap_or(self.ram);
+            }
+            if t >= 1.0 || hidden {
+                self.sweep = None;
+            }
+        }
+        if self.sweep.is_none() {
+            let _ = KillTimer(Some(self.surf.hwnd), T_SWEEP);
+        }
+        if !hidden {
+            self.draw(gfx, theme);
+            self.surf.present(self.pos.0, self.pos.1, 1.0);
+            self.look = Some(self.now(theme));
+        }
+    }
+
     unsafe fn hide(&mut self) {
         if self.look.take().is_some() {
             let _ = ShowWindow(self.surf.hwnd, SW_HIDE);
@@ -319,7 +429,8 @@ impl Stats {
             }
             self.before = now;
         }
-        if self.shown.meters.ram() {
+        // En pleno barrido la lee él, cuando toca.
+        if self.shown.meters.ram() && self.sweep.is_none() {
             self.ram = memory().unwrap_or(self.ram);
         }
         if self.shown.disk || self.shown.others {
@@ -461,17 +572,82 @@ impl Stats {
     unsafe fn draw_ram(&self, gfx: &Gfx, theme: &Theme, x: f32) {
         let s = self.scale;
         let cy = self.pill(theme, x, RAM_W);
+        let sweep = self.sweep.as_ref().map(|w| (w.from, SweepPose::at(w.at.elapsed().as_secs_f32() / SWEEP)));
         let (pct, gb) = self.ram;
         let cx = x + 20.0 * s;
-        self.ring(gfx, theme, (cx, cy, 10.0), pct, HIGH);
+        let ring = sweep.map_or(pct, |(from, p)| (from.0 as f32 + (pct as f32 - from.0 as f32) * p.drop).round() as u32);
+        self.ring(gfx, theme, (cx, cy, 10.0), ring, HIGH);
         // Un módulo de memoria: caja y tres patas.
         let dim = rgba(theme.fg(), 0.7);
         self.frame(cx, cy - 0.7 * s, 4.5, 2.4, dim);
         for d in [-2.5, 0.0, 2.5] {
             self.line((cx + d * s, cy + 2.0 * s), (cx + d * s, cy + 3.6 * s), 1.0, dim);
         }
-        let end = self.label(gfx, &format!("{pct}%"), true, x + 37.0 * s, cy, rgba(theme.fg(), 0.95));
-        self.label(gfx, &format!("{}.{} GB", gb / 10, gb % 10), false, end + 5.0 * s, cy, rgba(theme.fg(), 0.65));
+        let Some((from, p)) = sweep else { return self.ram_text(gfx, theme, x, cy, (pct, gb), 1.0) };
+        if p.beam < 1.0 {
+            // Lo que la luz aún no ha tocado sigue ahí.
+            let lx = x + (-6.0 + (RAM_W + 30.0) * p.beam) * s;
+            let rest = D2D_RECT_F { left: lx, top: 0.0, right: (x + RAM_W * s).max(lx), bottom: self.surf.h as f32 };
+            self.surf.rt.PushAxisAlignedClip(&raw const rest, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.ram_text(gfx, theme, x, cy, from, 1.0);
+            self.surf.rt.PopAxisAlignedClip();
+            self.beam(theme, x, cy, lx);
+        }
+        if p.freed > 0.0 {
+            let c = D2D1_COLOR_F { a: p.freed, ..theme.accent };
+            self.label(gfx, &freed_text(from.1, gb), true, x + 37.0 * s, cy, c);
+        }
+        if p.new > 0.0 {
+            self.ram_text(gfx, theme, x, cy, (pct, gb), p.new);
+        }
+    }
+
+    /// "43%  13.7 GB" con opacidad `k`.
+    unsafe fn ram_text(&self, gfx: &Gfx, theme: &Theme, x: f32, cy: f32, (pct, gb): (u32, u32), k: f32) {
+        let s = self.scale;
+        let end = self.label(gfx, &format!("{pct}%"), true, x + 37.0 * s, cy, rgba(theme.fg(), 0.95 * k));
+        let gb = format!("{}.{} GB", gb / 10, gb % 10);
+        self.label(gfx, &gb, false, end + 5.0 * s, cy, rgba(theme.fg(), 0.65 * k));
+    }
+
+    /// La franja de luz en `lx`, con su estela detrás y motas delante, sin
+    /// salirse de la pastilla que empieza en `x`.
+    unsafe fn beam(&self, theme: &Theme, x: f32, cy: f32, lx: f32) {
+        let s = self.scale;
+        let r = PILL_H * s / 2.0 - 1.0;
+        let (left, right) = (x + 1.0, x + RAM_W * s - 1.0);
+        // Media altura de la pastilla en `px`: en las puntas es redonda.
+        let half = |px: f32| {
+            let d = (left + r - px).max(px - (right - r)).clamp(0.0, r);
+            (r * r - d * d).sqrt()
+        };
+        let slice = |from: f32, w: f32, c: D2D1_COLOR_F| {
+            let (a, b) = (from.max(left), (from + w).min(right));
+            if a < b {
+                let h = half(f32::midpoint(a, b));
+                self.surf.fill(&rrect(a, cy - h, b, cy + h, 0.0), c);
+            }
+        };
+        let tail = (30.0 * s).round() as i32;
+        for i in 0..tail {
+            let k = 1.0 - i as f32 / tail as f32;
+            slice(lx.floor() - 1.0 - i as f32, 1.0, D2D1_COLOR_F { a: 0.5 * k * k, ..theme.accent });
+        }
+        // Blanca sobre oscuro; sobre claro, el acento: en negro no sería luz.
+        let light = if theme.light { theme.accent } else { rgba(theme.fg(), 0.95) };
+        slice(lx.floor(), (1.3 * s).max(1.0), light);
+        // Las motas aparecen al entrar la luz.
+        let come = ((lx - left) / (12.0 * s)).clamp(0.0, 1.0);
+        for i in 0..12 {
+            // Repartidas sin orden aparente, pero siempre igual.
+            let (u, v) = ((i as f32 * 0.618).fract(), (i as f32 * 0.755 + 0.3).fract());
+            let px = lx + (3.0 + 17.0 * u) * s;
+            let py = cy + ((v - 0.5) * 22.0 + (lx / s * 0.25 + i as f32).sin() * 1.5) * s;
+            if px < right && (py - cy).abs() < half(px) - s {
+                let d = 0.9 * s;
+                self.surf.fill(&rrect(px - d, py - d, px + d, py + d, d), D2D1_COLOR_F { a: 0.65 * (1.0 - u) * come, ..light });
+            }
+        }
     }
 
     unsafe fn draw_disk(&self, gfx: &Gfx, theme: &Theme, x: f32) {
@@ -542,6 +718,7 @@ impl Stats {
 
     unsafe fn on_msg(&mut self, gfx: &Gfx, theme: &Theme, widget: bool, m: u32, wp: WPARAM, lp: LPARAM) {
         match m {
+            WM_TIMER if wp.0 == T_SWEEP => self.sweep_frame(gfx, theme),
             WM_TIMER => self.sample(gfx, theme, widget),
             WM_POWERBROADCAST if wp.0 == PBT_POWERSETTINGCHANGE as usize && lp.0 != 0 => {
                 // SAFETY: con `PBT_POWERSETTINGCHANGE`, `lparam` apunta a un
@@ -580,25 +757,77 @@ fn arc(cx: f32, cy: f32, r: f32, part: f32) -> Vec<Vector2> {
         .collect()
 }
 
+/// Qué hace el ratón en la pastilla de RAM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RamClick {
+    /// Clic derecho: el menú de limpieza.
+    Menu,
+    /// Doble clic: cerrarlo todo.
+    CloseAll,
+    /// Un clic: el Administrador de tareas, si no llega otro.
+    Wait,
+    Nothing,
+}
+
+/// `double`: este `WM_LBUTTONUP` es el que termina un doble clic.
+fn ram_click(m: u32, double: bool) -> RamClick {
+    match m {
+        WM_RBUTTONUP => RamClick::Menu,
+        WM_LBUTTONDBLCLK => RamClick::CloseAll,
+        WM_LBUTTONUP if !double => RamClick::Wait,
+        _ => RamClick::Nothing,
+    }
+}
+
+/// Abre un programa o una carpeta, en otro hilo: puede tardar.
+fn open(what: String) {
+    let _ = std::thread::Builder::new().name("rg-open".into()).spawn(move || {
+        let what = HSTRING::from(what);
+        // SAFETY: `what` vive toda la llamada; el resto de punteros, nulos.
+        unsafe { ShellExecuteW(None, w!("open"), &what, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    });
+}
+
+/// Hubo un doble clic y aún no se ha soltado el botón.
+static DOUBLE: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN => DOUBLE.store(false, Ordering::Relaxed),
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
             let x = super::mouse_xy(lp).0;
-            // CPU y RAM, el Administrador de tareas; el disco, su carpeta; los
-            // otros, "Este equipo", que los enseña todos.
-            let what = match with_state(|s| s.stats.visible().at(x / s.stats.scale)).flatten() {
-                Some(Pill::Disk) => format!("{}\\", system_drive()),
-                Some(Pill::Others) => "shell:MyComputerFolder".into(),
-                Some(_) => "taskmgr.exe".into(),
-                None => return LRESULT(0),
-            };
-            // En otro hilo: abrir un programa puede tardar.
-            let _ = std::thread::Builder::new().name("rg-open".into()).spawn(move || {
-                let what = HSTRING::from(what);
-                // SAFETY: `what` vive toda la llamada; el resto de punteros, nulos.
-                unsafe { ShellExecuteW(None, w!("open"), &what, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-            });
+            let double = m == WM_LBUTTONUP && DOUBLE.swap(false, Ordering::Relaxed);
+            let pill = with_state(|s| s.stats.visible().at(x / s.stats.scale)).flatten();
+            if pill == Some(Pill::Ram) {
+                match ram_click(m, double) {
+                    RamClick::Menu => crate::dev_clean::menu(),
+                    RamClick::CloseAll => {
+                        let _ = KillTimer(Some(h), T_CLICK);
+                        DOUBLE.store(true, Ordering::Relaxed);
+                        with_state(|s| s.stats.sweep());
+                        crate::dev_clean::close_all();
+                    }
+                    RamClick::Wait => {
+                        SetTimer(Some(h), T_CLICK, GetDoubleClickTime(), None);
+                    }
+                    RamClick::Nothing => {}
+                }
+            } else if m == WM_LBUTTONUP {
+                // La CPU, el Administrador de tareas; el disco, su carpeta;
+                // los otros, "Este equipo", que los enseña todos.
+                match pill {
+                    Some(Pill::Cpu) => open("taskmgr.exe".into()),
+                    Some(Pill::Disk) => open(format!("{}\\", system_drive())),
+                    Some(Pill::Others) => open("shell:MyComputerFolder".into()),
+                    Some(Pill::Ram) | None => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == T_CLICK => {
+            let _ = KillTimer(Some(h), T_CLICK);
+            open("taskmgr.exe".into());
             return LRESULT(0);
         }
         WM_TIMER | WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
@@ -716,6 +945,70 @@ mod tests {
             st.history[HISTORY - 1] = 0.5;
             assert_ne!(st.now(&theme), was);
         }
+    }
+
+    #[test]
+    fn the_sweep_ends_as_a_normal_pill_and_never_jumps() {
+        let end = SweepPose::at(1.0);
+        assert_eq!(end, SweepPose { beam: 1.0, freed: 0.0, new: 1.0, drop: 1.0 });
+        assert_eq!(SweepPose::at(0.0), SweepPose { beam: 0.0, freed: 0.0, new: 0.0, drop: 0.0 });
+        // Lo liberado sale cuando la RAM ya se ha vuelto a leer.
+        assert!((SweepPose::at(SWEPT).beam - 1.0).abs() < 1e-3 && SweepPose::at(SWEPT).freed <= 0.0);
+        let mut was = SweepPose::at(0.0);
+        for i in 1..=1000 {
+            let p = SweepPose::at(i as f32 / 1000.0);
+            assert!((p.beam - was.beam).abs() < 0.02 && (p.freed - was.freed).abs() < 0.02);
+            // Lo liberado y el número nuevo no se pisan.
+            assert!(p.freed * p.new <= 0.0);
+            was = p;
+        }
+        assert_eq!([freed_text(137, 121), freed_text(121, 122)], ["\u{2212}1.6 GB", "Clean"]);
+    }
+
+    /// Guarda en `RG_SHOTS` varios fotogramas del barrido, claro y oscuro.
+    #[test]
+    #[ignore = "guarda imágenes para mirarlas"]
+    fn sweep_frames() {
+        use windows::Win32::Graphics::Gdi::*;
+        let Some(dir) = std::env::var_os("RG_SHOTS") else { return };
+        // SAFETY: todo se crea, se usa y se suelta en este hilo; el búfer de
+        // `GetDIBits` mide lo que dice la cabecera.
+        unsafe {
+            let gfx = Gfx::new().unwrap();
+            for light in [false, true] {
+                let theme = Theme::with(light);
+                for pc in [0u16, 12, 20, 24, 28, 34, 60, 82, 95] {
+                    let mut st = Stats::on(HWND::default(), &gfx).unwrap();
+                    st.shown.meters = Meters::Ram;
+                    st.scale = 2.0;
+                    st.ram = (38, 121);
+                    let ago = std::time::Duration::from_secs_f32(SWEEP * f32::from(pc) / 100.0);
+                    let at = Instant::now().checked_sub(ago).unwrap();
+                    st.sweep = Some(Sweep { at, from: (43, 137), read: true });
+                    st.surf.resize(268, 96);
+                    st.draw(&gfx, &theme);
+                    let mut bmi = BITMAPINFO::default();
+                    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    (bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight) = (268, -96);
+                    (bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount) = (1, 32);
+                    let mut buf = vec![0u8; 268 * 96 * 4];
+                    let _ = GdiFlush();
+                    let px = Some(buf.as_mut_ptr().cast());
+                    GetDIBits(st.surf.dc, st.surf.bmp, 0, 96, px, &raw mut bmi, DIB_RGB_COLORS);
+                    let name = format!("sweep-{}-{pc:02}.bgra", u8::from(light));
+                    std::fs::write(std::path::Path::new(&dir).join(name), &buf).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ram_clicks() {
+        // Un doble clic llega como: soltar, doble, soltar.
+        assert_eq!(ram_click(WM_LBUTTONUP, false), RamClick::Wait);
+        assert_eq!(ram_click(WM_LBUTTONDBLCLK, false), RamClick::CloseAll);
+        assert_eq!(ram_click(WM_LBUTTONUP, true), RamClick::Nothing);
+        assert_eq!(ram_click(WM_RBUTTONUP, false), RamClick::Menu);
     }
 
     /// En la barra de tareas de verdad durante `RG_STATS_LIVE` segundos:

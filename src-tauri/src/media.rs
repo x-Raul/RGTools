@@ -97,11 +97,22 @@ pub fn set_page(eval: impl Fn(&str) + Send + Sync + 'static) {
     let _ = PAGE.set(Box::new(eval));
 }
 
+/// Color propio de la barra de la página: el de la canción con `song_bars`;
+/// vacío si es el mismo acento.
+pub fn page_music() -> String {
+    if crate::settings::song_bars() {
+        crate::settings::css_hex(crate::settings::music_accent())
+    } else {
+        String::new()
+    }
+}
+
 /// La página del reproductor toma el acento de la app.
 pub fn page_accent() {
     if let Some(eval) = PAGE.get() {
         let c = crate::settings::css_hex(crate::settings::accent());
-        eval(&format!("window.__rg&&window.__rg.setAccent&&window.__rg.setAccent('{c}')"));
+        let song = crate::settings::Accent::from_cover();
+        eval(&format!("window.__rg&&window.__rg.setAccent&&window.__rg.setAccent('{c}',{song},'{}',{})", page_music(), crate::settings::glow()));
     }
 }
 

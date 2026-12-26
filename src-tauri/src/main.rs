@@ -179,7 +179,8 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![now_playing, window_ctl, pins])
         .setup(move |app| {
-            let config_dir = app.path().config_dir().ok();
+            // Antes de leer nada: la carpeta de ajustes se llamaba `MusicRG`.
+            let config_dir = app.path().config_dir().ok().inspect(|d| settings::migrate_dir(d));
             let prefs = config_dir.as_deref().map_or_else(Settings::default, settings::load);
             let handle = app.handle().clone();
             let overlay = Overlay::spawn(prefs.widget, prefs.caps, prefs.others, move |action| match action {
@@ -236,7 +237,7 @@ fn main() {
             // Arrancada por Windows al iniciar sesión: solo widget, aviso de
             // Bloq Mayús y bandeja. Abierta a mano, RG Tools. El reproductor
             // (WebView2, cientos de MB) no se crea hasta que se pide.
-            tray::build(app, prefs, config_dir.as_deref())?;
+            tray::build(app, config_dir.as_deref())?;
             if !autostart::launched_at_login() && !settings_demo && !osd_demo {
                 tray::open_settings(app.handle());
             }
@@ -380,7 +381,7 @@ fn build_player(app: &AppHandle, visible: bool) -> Result<(), Box<dyn std::error
     let theme = THEME_CSS.replace("#ff4d6d", &accent);
     let css = match app.path().config_dir() {
         Ok(dir) => {
-            let user = std::fs::read_to_string(dir.join("MusicRG").join("theme.css")).unwrap_or_default();
+            let user = std::fs::read_to_string(settings::data_dir(&dir).join("theme.css")).unwrap_or_default();
             format!("{theme}\n{user}")
         }
         Err(_) => theme,
@@ -406,6 +407,9 @@ fn build_player(app: &AppHandle, visible: bool) -> Result<(), Box<dyn std::error
             &SHELL_JS
                 .replace("__RG_CSS__", &serde_json::to_string(&css)?)
                 .replace("__RG_DYNAMIC__", &style)
+                .replace("__RG_FROM_COVER__", &settings::Accent::from_cover().to_string())
+                .replace("__RG_GLOW__", &settings::glow().to_string())
+                .replace("__RG_MUSIC__", &format!("\"{}\"", media::page_music()))
                 .replace("__RG_ACCENT__", &format!("\"{accent}@{born}\"")),
         );
         builder = builder.decorations(false);

@@ -53,6 +53,10 @@ pub enum Key {
     Widget,
     Others,
     Flat,
+    /// La música, del color de la canción aunque el acento sea otro.
+    SongBars,
+    /// Halo de luz en lo encendido.
+    Glow,
     Caps,
     KeepAwake,
     Autostart,
@@ -460,7 +464,7 @@ impl Pick {
             Self::Awake => &["Always", "5 min", "10 min", "15 min", "30 min", "60 min"],
             Self::FreeIdle => &["Off", "Instant", "5 min", "10 min", "15 min", "30 min", "60 min"],
             // En el orden de `Accent::ALL`.
-            Self::Accent => &["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink", "Windows", "Song"],
+            Self::Accent => &["Red", "Orange", "Yellow", "White", "Indigo", "Purple", "Pink", "Windows", "Song"],
         }
     }
 }
@@ -479,6 +483,7 @@ const ITEMS: &[Item] = &[
     Item::Toggle(Key::Widget, "Taskbar widget", IC_WIDGET),
     Item::Choice(Pick::Style, "Widget style", IC_MUSIC),
     Item::Choice(Pick::Accent, "Accent color", IC_ACCENT),
+    Item::Toggle(Key::SongBars, "Song colors on music bars", IC_MUSIC),
     Item::Toggle(Key::Others, "Show other apps", IC_OTHERS),
     Item::Toggle(Key::Flat, "Flat audio bars", IC_FLAT),
     Item::Page(Tab::Search),
@@ -489,6 +494,7 @@ const ITEMS: &[Item] = &[
     Item::Page(Tab::System),
     Item::Toggle(Key::Autostart, "Start with Windows", IC_START),
     Item::Toggle(Key::Caps, "Caps Lock toast", IC_CAPS),
+    Item::Toggle(Key::Glow, "Glow", IC_ACCENT),
     Item::Choice(Pick::Taskbar, "Taskbar background", IC_CLEAR_TASKBAR),
     Item::Toggle(Key::KeepAwake, "Keep PC awake", IC_AWAKE),
     Item::Choice(Pick::Screen, "Screen care", IC_SCREEN),
@@ -496,7 +502,7 @@ const ITEMS: &[Item] = &[
 ];
 
 /// Cuántos interruptores hay (para las animaciones).
-const TOGGLES: usize = 9;
+const TOGGLES: usize = 11;
 
 /// Qué se está viendo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -609,6 +615,9 @@ fn subtitle(key: Key, ui: &Ui) -> String {
         Key::Widget => "What's playing, or a volume button when it's quiet".into(),
         Key::Others => "Browser, Spotify\u{2026} when RG is idle".into(),
         Key::Flat => "Bars rest on a baseline".into(),
+        Key::Glow => "Soft light around the accent color".into(),
+        Key::SongBars if ui.vals.prefs.accent == Accent::Song => "The accent already follows the song".into(),
+        Key::SongBars => "Mixer, widget and player; the rest, your accent".into(),
         Key::Caps => "Shows when Caps Lock turns on or off".into(),
         // Screen care sigue apagando la pantalla aunque esto esté activo.
         Key::KeepAwake if ui.vals.prefs.screen_care => "No sleep; Screen care still turns the screen off".into(),
@@ -1093,6 +1102,8 @@ impl Ui {
             Key::Widget => p.widget,
             Key::Others => p.others,
             Key::Flat => p.flat,
+            Key::SongBars => p.song_bars,
+            Key::Glow => p.glow,
             Key::Caps => p.caps,
             Key::KeepAwake => p.keep_awake,
             Key::Autostart => self.vals.autostart,
@@ -1108,6 +1119,8 @@ impl Ui {
             Key::Widget => p.widget = on,
             Key::Others => p.others = on,
             Key::Flat => p.flat = on,
+            Key::SongBars => p.song_bars = on,
+            Key::Glow => p.glow = on,
             Key::Caps => p.caps = on,
             Key::KeepAwake => p.keep_awake = on,
             Key::Autostart => self.vals.autostart = on,
@@ -1949,6 +1962,26 @@ impl Ui {
         self.rt.CreateRadialGradientBrush(&raw const props, None, &self.stops(stops)?).ok()
     }
 
+    /// Halo de luz de color `c` que se apaga hacia `r`.
+    unsafe fn glow(&self, cx: f32, cy: f32, r: f32, c: u32, a: f32) {
+        if !settings::glow() {
+            return;
+        }
+        let stops = [(0.0, rgba(c, a)), (0.45, rgba(c, a * 0.4)), (1.0, rgba(c, 0.0))];
+        if let Some(b) = self.radial(pt(cx, cy), r, &stops) {
+            self.rt.FillEllipse(&circle(cx, cy, r), &b);
+        }
+    }
+
+    /// Raya encendida en el acento, con su halo. `k`: 0 = apagada (de color
+    /// `off`), 1 = a tope.
+    unsafe fn lit_line(&self, a: Vector2, b: Vector2, off: u32, k: f32) {
+        for (w, alpha) in [(7.0, 0.1), (4.5, 0.16), (2.75, 0.3)].into_iter().filter(|_| settings::glow()) {
+            self.line(a, b, w, rgba(accent(), alpha * k));
+        }
+        self.line(a, b, 1.25 + 0.25 * k, mix(off, accent(), k));
+    }
+
     /// Figura a medida: `f` la traza en el `sink`.
     unsafe fn path(&self, f: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry> {
         let geo = self.rt.GetFactory().ok()?.CreatePathGeometry().ok()?;
@@ -2202,7 +2235,7 @@ impl Ui {
         self.carriage(cl, ct, cr, sb - 2.0 + if pressed { 0.5 } else { 0.0 }, 0.0, 3.5);
         // Testigo: una raya de acento al pie del carro, encendida salvo en "Off".
         let ly = (sb - 5.0).round() + 0.5;
-        self.line(pt(cl + 8.0, ly), pt(cr - 8.0, ly), 1.25, mix(BEZEL, accent(), lit));
+        self.lit_line(pt(cl + 8.0, ly), pt(cr - 8.0, ly), BEZEL, lit);
         let over = if hovered && !(pick == Pick::Player && self.on_music) { seg_at(self.mouse_x, n) } else { None };
         for (i, label) in labels.iter().enumerate() {
             let x = l + sw * i as f32;
@@ -2211,7 +2244,7 @@ impl Ui {
             let base = if over == Some(i) { rgb(HI) } else { mix(LO, MID, 0.7) };
             let c = lerp(base, rgb(HI), under);
             if pick == Pick::Accent {
-                self.swatch(Accent::ALL[i], x + sw / 2.0, st + 11.0, under.max(if over == Some(i) { 0.6 } else { 0.0 }));
+                self.swatch(Accent::ALL[i], x + sw / 2.0, f32::midpoint(st, sb), under.max(if over == Some(i) { 0.6 } else { 0.0 }));
                 continue;
             }
             let wide: Vec<u16> = label.encode_utf16().collect();
@@ -2226,11 +2259,12 @@ impl Ui {
         }
     }
 
-    /// Muestra de un acento centrada en (`cx`, `cy`): un círculo de su color;
+    /// Muestra de un acento centrada en (`cx`, `cy`): un círculo de su color con su halo;
     /// el de Windows, sus cuatro cuadros; el de la canción, una nota. `k`: 0 = en reposo, 1 = elegido.
     unsafe fn swatch(&self, a: Accent, cx: f32, cy: f32, k: f32) {
-        let c = rgba(a.rgb(), 0.75 + 0.25 * k);
+        let c = rgb(a.rgb());
         let r = 4.5 + k;
+        self.glow(cx, cy, 11.0 + 2.0 * k, a.rgb(), 0.55 + 0.25 * k);
         if a == Accent::Windows {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 let (x, y) = (cx + dx * (r / 2.0 + 0.4), cy + dy * (r / 2.0 + 0.4));
@@ -2284,7 +2318,7 @@ impl Ui {
                 let down = if pressed && over == Some(i) { 0.5 } else { 0.0 };
                 self.carriage(cl, st + 2.0 + down, cr, sb - 2.0 + down, if over == Some(i) { 1.0 } else { 0.0 }, 3.5);
                 let ly = (sb - 5.0).round() + 0.5;
-                self.line(pt(cl + 8.0, ly), pt(cr - 8.0, ly), 1.25, rgb(accent()));
+                self.lit_line(pt(cl + 8.0, ly), pt(cr - 8.0, ly), BEZEL, 1.0);
             }
             if focused && i == self.drive_cur {
                 let fr = rrect(cl - 1.0, st + 1.0, cr + 1.0, sb - 1.0, 4.0);
@@ -2355,7 +2389,10 @@ impl Ui {
                 format!("Unload the player after {} min closed and silent", self.vals.free_minutes.unwrap_or(0))
             }
             (Pick::Style, 0) => "Audio bars in the accent color".into(),
-            (Pick::Style, 1) => "Cover colors and five waves; Ctrl + wheel on the widget".into(),
+            (Pick::Style, 1) => "Five overlapping waves; Ctrl + wheel on the widget".into(),
+            (Pick::Accent, i) if self.vals.prefs.song_bars && Accent::ALL.get(i) != Some(&Accent::Song) => {
+                format!("{}, except on the music bars", pick.labels()[i])
+            }
             (Pick::Accent, i) if Accent::ALL.get(i) == Some(&Accent::Windows) => {
                 "Follows Windows, across the whole app".into()
             }
@@ -2517,10 +2554,7 @@ impl Ui {
         }
         // Testigo.
         let y = b - 2.5;
-        for (w, a) in [(5.0, 0.12), (3.0, 0.2)] {
-            self.line(pt(l + 12.0, y), pt(r - 12.0, y), w, rgba(accent(), a));
-        }
-        self.line(pt(l + 12.0, y), pt(r - 12.0, y), 1.5, rgb(accent()));
+        self.lit_line(pt(l + 12.0, y), pt(r - 12.0, y), BEZEL, 1.0);
     }
 
     /// Regla bajo el raíl: una marca cada 6 px, mayor cada cinco. Las que
@@ -2539,7 +2573,7 @@ impl Ui {
 
     /// Pie: dónde se guardan los ajustes y, a la derecha, la versión.
     unsafe fn paint_footer(&self, t: f32) {
-        self.text(r"%APPDATA%\MusicRG\settings.json", &self.fmts.sub, PAD, t + 10.0, 300.0, LO);
+        self.text(r"%APPDATA%\RG Tools\settings.json", &self.fmts.sub, PAD, t + 10.0, 300.0, LO);
         let v = concat!("v", env!("CARGO_PKG_VERSION"));
         self.text(v, &self.fmts.small_r, W - PAD - 100.0, t + 10.0, 100.0, LO);
     }
@@ -2595,7 +2629,7 @@ impl Ui {
         // Línea encendida: de la izquierda de la ranura hasta el carro.
         if e > 0.01 {
             let ly = cy.round() + 0.5;
-            self.line(pt(x + 4.0, ly), pt(cl, ly), 1.25, mix(FACE, accent(), e));
+            self.lit_line(pt(x + 4.0, ly), pt(cl, ly), FACE, e);
         }
         // Halo del carro sobre la ranura (sombra de contacto).
         let shadow = rrect(cl - 0.5, ct + 0.5, cl + cw + 0.5, ct + ch + 1.0, 3.0);
@@ -2619,6 +2653,9 @@ impl Ui {
         // Testigo: apagado, un punto gris; encendido, el acento.
         let lx = cl + cw - 3.5;
         let lamp = circle(lx, ct + ch / 2.0 - 1.0, 1.6);
+        if e > 0.01 {
+            self.glow(lx, ct + ch / 2.0 - 1.0, 7.0, accent(), 0.7 * e);
+        }
         self.rt.FillEllipse(&raw const lamp, self.color(mix(FACE, accent(), e)));
         self.rt.DrawEllipse(&raw const lamp, self.color(mix(BEZEL, accent(), e)), 0.75, None);
     }
@@ -2741,7 +2778,7 @@ impl Ui {
         // Piloto: un LED con su aro; encendido, con halo y un punto de brillo.
         let (lx, ly) = (x + 4.5, top + 12.0);
         if on {
-            self.rt.FillEllipse(&circle(lx, ly, 8.0), self.color(rgba(accent(), 0.12)));
+            self.glow(lx, ly, 11.0, accent(), 0.6);
         }
         self.rt.FillEllipse(&circle(lx, ly, 4.5), self.color(mix(BEZEL, BG, 0.3)));
         self.rt.FillEllipse(&circle(lx, ly, 3.0), self.color(if on { rgb(accent()) } else { mix(FACE, FAINT, 0.7) }));

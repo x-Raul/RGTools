@@ -1839,6 +1839,22 @@ impl Ui {
 
     // -- Dibujo -------------------------------------------------------------
 
+    /// Halo de una pieza encendida en el acento. Va debajo de ella.
+    unsafe fn halo(&self, r: D2D_RECT_F, rad: f32) {
+        if !crate::settings::glow() {
+            return;
+        }
+        for (d, a) in crate::bars::GLOW {
+            let big = D2D1_ROUNDED_RECT {
+                rect: rect(r.left - d, r.top - d, r.right + d, r.bottom + d),
+                radiusX: rad + d,
+                radiusY: rad + d,
+            };
+            self.brush.SetColor(&D2D1_COLOR_F { a, ..rgb(accent()) });
+            self.rt.FillRoundedRectangle(&raw const big, &self.brush);
+        }
+    }
+
     unsafe fn color(&self, c: u32) -> &ID2D1SolidColorBrush {
         self.brush.SetColor(&rgb(c));
         &self.brush
@@ -1922,7 +1938,9 @@ impl Ui {
             };
             self.text_at(&hint, &self.fmts.query, TEXT_X, ty, room, FAINT);
             if self.caret_on {
-                self.rt.FillRectangle(&rect(TEXT_X, cy - 12.0, TEXT_X + 1.5, cy + 12.0), self.color(accent()));
+                let r = rect(TEXT_X, cy - 12.0, TEXT_X + 1.5, cy + 12.0);
+                self.halo(r, 0.75);
+                self.rt.FillRectangle(&raw const r, self.color(accent()));
             }
         } else {
             let wide: Vec<u16> = self.text.encode_utf16().collect();
@@ -1953,7 +1971,9 @@ impl Ui {
                 );
                 if self.caret_on && !self.all {
                     let x = TEXT_X - shift + caret_x;
-                    self.rt.FillRectangle(&rect(x, cy - 12.0, x + 1.5, cy + 12.0), self.color(accent()));
+                    let r = rect(x, cy - 12.0, x + 1.5, cy + 12.0);
+                    self.halo(r, 0.75);
+                    self.rt.FillRectangle(&raw const r, self.color(accent()));
                 }
                 self.rt.PopAxisAlignedClip();
             }
@@ -1984,6 +2004,7 @@ impl Ui {
             self.rt.FillRoundedRectangle(&raw const bg, self.color(if selected { SEL } else { HOVER }));
             if selected {
                 let bar = D2D1_ROUNDED_RECT { rect: rect(LIST_PAD, t + 12.0, LIST_PAD + 3.0, t + ROW_H - 12.0), radiusX: 1.5, radiusY: 1.5 };
+                self.halo(bar.rect, 1.5);
                 self.rt.FillRoundedRectangle(&raw const bar, self.color(accent()));
             }
         }
@@ -2089,6 +2110,10 @@ impl Ui {
         self.paint_thumb(&hit, icon, sq, 8.0);
         if selected {
             let ring = D2D1_ROUNDED_RECT { rect: rect(sq.left - 2.0, sq.top - 2.0, sq.right + 2.0, sq.bottom + 2.0), radiusX: 9.5, radiusY: 9.5 };
+            for (d, a) in crate::bars::GLOW.into_iter().filter(|_| crate::settings::glow()) {
+                self.brush.SetColor(&D2D1_COLOR_F { a, ..rgb(accent()) });
+                self.rt.DrawRoundedRectangle(&raw const ring, &self.brush, 2.0 + 2.0 * d, None);
+            }
             self.rt.DrawRoundedRectangle(&raw const ring, self.color(accent()), 2.0, None);
         }
         if self.ai_range.contains(&i) {

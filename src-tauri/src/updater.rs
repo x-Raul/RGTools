@@ -14,7 +14,9 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::lock::lock;
 
-const CHECK_TEXT: &str = "Check for updates";
+/// Lleva la versión instalada, para no gastar otra línea del menú en ella.
+const CHECK_TEXT: &str = concat!("Check for updates (v", env!("CARGO_PKG_VERSION"), ")");
+const UP_TO_DATE: &str = concat!("Up to date (v", env!("CARGO_PKG_VERSION"), ") ✓");
 const FIRST_CHECK: Duration = Duration::from_secs(20);
 const EVERY: Duration = Duration::from_hours(6);
 
@@ -83,7 +85,7 @@ async fn check(app: &AppHandle, manual: bool) {
             }
             *lock(&state.pending) = Some(update);
         }
-        Ok(None) => set(&state.item, if manual { "Up to date ✓" } else { CHECK_TEXT }, true),
+        Ok(None) => set(&state.item, if manual { UP_TO_DATE } else { CHECK_TEXT }, true),
         Err(e) => {
             crate::log::line(&format!("update check: {e}"));
             set(&state.item, if manual { "Update check failed – retry" } else { CHECK_TEXT }, true);

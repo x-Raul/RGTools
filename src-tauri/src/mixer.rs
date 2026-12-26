@@ -62,7 +62,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::audio::Source;
 use crate::bars::{self, Bars};
-use crate::settings::{accent, flat_bars, WidgetStyle};
+use crate::settings::{flat_bars, music_accent, Accent, WidgetStyle};
 use crate::swell::Swell;
 use crate::waves::Waves;
 use crate::mixer_audio::{App, IconSrc, Mixer, WM_DEVICE, WM_SESSIONS, WM_VOLUME};
@@ -1519,13 +1519,18 @@ impl Ui {
         }
     }
 
-    /// Los colores de la canción: los de la carátula o, si es gris o en
-    /// Classic, tonos del acento de la app (como en el widget).
+    /// Los colores de la línea de tiempo. El primero es siempre el acento de
+    /// la app, el mismo de los deslizadores y del widget; los demás, de la
+    /// carátula si el acento es el de la canción, o tonos del acento.
     fn tones(&self) -> Vec<D2D1_COLOR_F> {
         match &self.art {
-            Some(a) if WidgetStyle::active().colorful() && !a.pal.is_empty() => a.pal.clone(),
+            Some(art) if Accent::from_cover() && WidgetStyle::active().colorful() && !art.pal.is_empty() => {
+                let mut pal = art.pal.clone();
+                pal[0] = rgb(music_accent());
+                pal
+            }
             _ => {
-                let a = rgb(accent());
+                let a = rgb(music_accent());
                 vec![a, lerp(a, rgb(WHITE), 0.3), a, lerp(a, rgb(BLACK), 0.2), lerp(a, rgb(WHITE), 0.75)]
             }
         }
@@ -2036,6 +2041,40 @@ impl Ui {
         self.rt.FillRoundedRectangle(&raw const rr, self.color(c));
     }
 
+    /// Halo de una pieza encendida (`bars::GLOW`), con fuerza `k`. Va debajo de ella.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn halo_rr(&self, l: f32, t: f32, r: f32, b: f32, rad: f32, c: D2D1_COLOR_F, k: f32) {
+        if !crate::settings::glow() {
+            return;
+        }
+        for (d, a) in bars::GLOW {
+            self.fill_rr(l - d, t - d, r + d, b + d, rad + d, D2D1_COLOR_F { a: a * k * c.a, ..c });
+        }
+    }
+
+    /// Luz redonda de color `c` que se apaga hacia `r`.
+    unsafe fn glow(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F, a: f32) {
+        if !crate::settings::glow() {
+            return;
+        }
+        let stop = |position, k: f32| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { a: a * k, ..c } };
+        let stops = [stop(0.0, 1.0), stop(0.45, 0.4), stop(1.0, 0.0)];
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: Vector2 { X: cx, Y: cy },
+            gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+            radiusX: r,
+            radiusY: r,
+        };
+        let e = D2D1_ELLIPSE { point: props.center, radiusX: r, radiusY: r };
+        if let Ok(b) = self
+            .rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .and_then(|s| self.rt.CreateRadialGradientBrush(&raw const props, None, &s))
+        {
+            self.rt.FillEllipse(&raw const e, &b);
+        }
+    }
+
     /// Borde de `w` px por dentro del rectángulo.
     #[allow(clippy::too_many_arguments)]
     unsafe fn edge_rr(&self, l: f32, t: f32, r: f32, b: f32, rad: f32, c: D2D1_COLOR_F, w: f32) {
@@ -2157,7 +2196,8 @@ impl Ui {
                 if *def {
                     // Marca de la predeterminada.
                     let (cx, cy) = (r - 20.0, it + MENU_ROW / 2.0);
-                    let c = self.color(rgb(accent()));
+                    self.glow(cx, cy, 13.0, rgb(music_accent()), 0.4);
+                    let c = self.color(rgb(music_accent()));
                     self.rt.DrawLine(pt(cx - 4.5, cy), pt(cx - 1.5, cy + 3.0), c, 1.6, &self.round);
                     self.rt.DrawLine(pt(cx - 1.5, cy + 3.0), pt(cx + 4.5, cy - 3.5), c, 1.6, &self.round);
                 }
@@ -2293,13 +2333,15 @@ impl Ui {
         let fx = SEEK_L + (SEEK_R - SEEK_L) * f;
         let hot = self.seek_hot.value();
         let th = 4.0 + 1.5 * hot;
-        // El mismo efecto y los mismos colores que el widget: los de la
-        // carátula o, si es gris o en Classic, el acento de la app.
+        // El mismo efecto y los mismos colores que el widget.
         let style = WidgetStyle::active();
         let tones = self.tones();
         let pal = &tones[..];
         let main = pal[0];
         let r = 5.5 + 1.0 * hot;
+        if style != WidgetStyle::Classic {
+            self.halo_rr(SEEK_L, SEEK_Y - 2.0, fx.max(SEEK_L + 4.0), SEEK_Y + 2.0, 2.0, main, 1.0);
+        }
         match style {
             WidgetStyle::Classic => self.paint_seek_bars(fx, main),
             WidgetStyle::Dynamic => {
@@ -2423,6 +2465,12 @@ impl Ui {
         let bars = self.row_bars.get("").unwrap_or(&still);
         let lit = (0..bars::COUNT).filter(|&i| BARS_L + bars::x(i) + bars::BAR_W / 2.0 <= fx).count();
         let amp = self.wave.value();
+        for (i, h) in bars.heights(lit).into_iter().enumerate().take(lit) {
+            let l = BARS_L + bars::x(i);
+            let h = bars::BAR_W + (h - bars::BAR_W) * amp;
+            let (t, b) = bars::span(SEEK_Y, h, flat_bars());
+            self.halo_rr(l, t, l + bars::BAR_W, b, bars::BAR_W / 2.0, main, bars::glow(h));
+        }
         for (i, h) in bars.heights(lit).into_iter().enumerate() {
             let l = BARS_L + bars::x(i);
             let h = bars::BAR_W + (h - bars::BAR_W) * amp;
@@ -2535,6 +2583,7 @@ impl Ui {
             _ => false,
         };
         if active {
+            self.glow(cx, cy, 16.0, lit, 0.4);
             self.rt.FillEllipse(&circle(cx, cy + 12.0, 1.5), self.color(lit));
         }
         let line =
@@ -2653,7 +2702,10 @@ impl Ui {
             let a = if self.pressed == Some(Hit::Row(i, Part::Mute)) { 0.04 } else { 0.08 };
             self.fill_rr(ml, mt, MUTE_R, mt + MUTE, 6.0, rgba(WHITE, a));
         }
-        let c = if muted { rgb(accent()) } else { rgb(MID) };
+        let c = if muted { rgb(music_accent()) } else { rgb(MID) };
+        if muted {
+            self.glow(ml + MUTE / 2.0, mid, 14.0, c, 0.4);
+        }
         self.speaker(ml + MUTE / 2.0, mid, 1.0, vol, muted, c);
     }
 
@@ -2664,9 +2716,16 @@ impl Ui {
         let tx = thumb_x(v);
         let flat = flat_bars();
         let rest = rgba(WHITE, 0.24);
-        let fill = if muted { rgba(WHITE, 0.4) } else { rgb(accent()) };
+        let fill = if muted { rgba(WHITE, 0.4) } else { rgb(music_accent()) };
         // El espectro entero cabe en lo marcado, sea cual sea el volumen.
         let lit = (0..bars::COUNT).filter(|&i| BARS_L + bars::x(i) + bars::BAR_W / 2.0 <= tx).count();
+        if !muted {
+            for (i, h) in bars.heights(lit).into_iter().enumerate().take(lit) {
+                let l = BARS_L + bars::x(i);
+                let (t, b) = bars::span(cy, h, flat);
+                self.halo_rr(l, t, l + bars::BAR_W, b, bars::BAR_W / 2.0, fill, bars::glow(h));
+            }
+        }
         for (i, h) in bars.heights(lit).into_iter().enumerate() {
             let l = BARS_L + bars::x(i);
             let r = l + bars::BAR_W;
@@ -2743,7 +2802,7 @@ impl Ui {
         if muted {
             let (a, b) = (pt(x + 3.0, y + ICON - 3.0), pt(x + ICON - 3.0, y + 3.0));
             self.rt.DrawLine(a, b, self.color(rgba(BG, 0.85)), 4.0, &self.round);
-            self.rt.DrawLine(a, b, self.color(rgb(accent())), 1.8, &self.round);
+            self.rt.DrawLine(a, b, self.color(rgb(music_accent())), 1.8, &self.round);
         }
     }
 

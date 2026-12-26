@@ -1,7 +1,7 @@
 //! IA local para el buscador (Ctrl+Espacio). Plan y mediciones en
 //! `docs/search-ai-plan.md`.
 //!
-//! - `config`: `%APPDATA%\MusicRG\ai.json` (motor y modelos; cambiar de
+//! - `config`: `%APPDATA%\RG Tools\ai.json` (motor y modelos; cambiar de
 //!   modelo es editar ese archivo).
 //! - `provider`: los traits `Embedder` y `Generator` y la implementación
 //!   para servidores compatibles con `OpenAI`.

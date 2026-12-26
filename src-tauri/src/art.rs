@@ -94,62 +94,6 @@ unsafe fn decode_stream(stream: &IStream, px: u32) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Dos colores vivos de la carátula (RGB `0xRRGGBB`): el principal y uno de
-/// otro tono para el degradado. `None` si es casi gris (blanco y negro,
-/// portadas lisas): entonces se usa el acento de Windows.
-///
-/// Histograma de tonos (24 cubetas de 15°) con cada píxel pesado por lo vivo
-/// que es (saturación × brillo), como hace One UI con su color dinámico. Los
-/// píxeles casi negros, casi blancos o grises no votan.
-pub fn palette(bgra: &[u8]) -> Option<(u32, u32)> {
-    const BINS: usize = 24;
-    // Por cubeta: peso y suma de r, g, b pesados.
-    let mut acc = [[0f32; 4]; BINS];
-    let mut total = 0f32;
-    for p in bgra.as_chunks::<4>().0 {
-        let a = f32::from(p[3]);
-        if a < 128.0 {
-            continue;
-        }
-        // Premultiplicado: se deshace para tener el color real.
-        let (r, g, b) = (f32::from(p[2]) / a, f32::from(p[1]) / a, f32::from(p[0]) / a);
-        let (h, s, v) = hsv(r, g, b);
-        if v < 0.18 || s < 0.22 {
-            continue;
-        }
-        let w = s * v * s;
-        let i = ((h / 360.0 * BINS as f32) as usize).min(BINS - 1);
-        acc[i][0] += w;
-        acc[i][1] += r * w;
-        acc[i][2] += g * w;
-        acc[i][3] += b * w;
-        total += w;
-    }
-    let px = (bgra.len() / 4).max(1) as f32;
-    // Menos de un ~3 % de color vivo: la carátula es gris a efectos prácticos.
-    if total < px * 0.03 {
-        return None;
-    }
-    // Se suaviza con las cubetas vecinas para que un tono partido en dos no pierda.
-    let score = |i: usize| acc[i][0] + f32::midpoint(acc[(i + 1) % BINS][0], acc[(i + BINS - 1) % BINS][0]);
-    let best = (0..BINS).max_by(|&a, &b| score(a).total_cmp(&score(b)))?;
-    let avg = |i: usize| {
-        let c = acc[i];
-        rgb(c[1] / c[0], c[2] / c[0], c[3] / c[0])
-    };
-    let main = avg(best);
-    // Segundo color: el mejor tono a 3 cubetas (45°) o más, si tiene algo de peso.
-    let far = |i: usize| {
-        let d = i.abs_diff(best);
-        d.min(BINS - d) >= 3
-    };
-    let second = (0..BINS)
-        .filter(|&i| far(i) && acc[i][0] > acc[best][0] * 0.12)
-        .max_by(|&a, &b| acc[a][0].total_cmp(&acc[b][0]))
-        .map_or_else(|| shift_hue(main, 28.0), avg);
-    Some((main, second))
-}
-
 /// Cinco colores para las olas del widget, como el reproductor de One UI 9:
 /// hasta cuatro tonos vivos distintos de la carátula (de más a menos
 /// presente) y, al final, uno claro para la cuña de debajo. Todos vivos y
@@ -223,6 +167,12 @@ pub fn swatches(bgra: &[u8]) -> Vec<u32> {
     out
 }
 
+/// El color de la barra de música: el primero de `swatches`. `None` si la
+/// carátula es casi gris.
+pub fn song_color(bgra: &[u8]) -> Option<u32> {
+    swatches(bgra).first().copied()
+}
+
 fn hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
@@ -272,19 +222,21 @@ fn shift_hue(c: u32, deg: f32) -> u32 {
 }
 
 /// Ajusta un color de la carátula para que se lea sobre la barra de tareas:
-/// sobre fondo oscuro, claro y vivo; sobre fondo claro, más oscuro.
+/// sobre fondo oscuro, claro y vivo; sobre fondo claro, más oscuro. Un gris
+/// (o el blanco) no tiene tono: sigue siendo gris.
 pub fn readable(c: u32, light_bg: bool) -> u32 {
     let (r, g, b) = split(c);
     let (h, s, v) = hsv(r, g, b);
+    let gray = s < 0.05;
     let (s, v) = if light_bg { (s.max(0.55), v.clamp(0.35, 0.62)) } else { (s.clamp(0.35, 0.8), v.max(0.88)) };
-    let (r, g, b) = from_hsv(h, s, v);
+    let (r, g, b) = from_hsv(h, if gray { 0.0 } else { s }, v);
     rgb(r, g, b)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod palette_tests {
-    use super::{palette, readable, split};
+    use super::{readable, split};
 
     fn img(colors: &[(u32, usize)]) -> Vec<u8> {
         let mut v = Vec::new();
@@ -297,34 +249,24 @@ mod palette_tests {
     }
 
     #[test]
-    fn gray_art_has_no_palette() {
-        assert_eq!(palette(&img(&[(0x10_1010, 500), (0xee_eeee, 500), (0x80_8080, 500)])), None);
-    }
-
-    #[test]
-    fn picks_the_vivid_colour_over_the_large_dull_area() {
-        // Mucho negro y gris, una mancha roja: manda el rojo.
-        let (main, second) = palette(&img(&[(0x05_0505, 800), (0x70_7070, 600), (0xe0_2020, 200)])).unwrap();
-        let (r, g, b) = split(main);
-        assert!(r > 0.8 && g < 0.25 && b < 0.25, "{main:06x}");
-        assert_ne!(main, second);
-    }
-
-    #[test]
-    fn second_colour_is_another_hue_when_there_is_one() {
-        let (main, second) = palette(&img(&[(0x20_40e0, 600), (0xf0_c020, 300)])).unwrap();
-        let (_, _, b) = split(main);
-        let (r, g, _) = split(second);
-        assert!(b > 0.8 && r > 0.8 && g > 0.6, "{main:06x} {second:06x}");
-    }
-
-    #[test]
     fn five_swatches_with_a_light_one_last() {
         let sw = super::swatches(&img(&[(0x10_1010, 300), (0xe0_3020, 300), (0x20_60e0, 200), (0xf0_f0e8, 200)]));
         assert_eq!(sw.len(), 5);
         let (r, g, b) = split(sw[4]);
         assert!(r.min(g).min(b) > 0.7, "{:06x}", sw[4]);
         assert_eq!(super::swatches(&img(&[(0x80_8080, 400)])), Vec::<u32>::new());
+    }
+
+    /// Un rojo vivo y mucho salmón apagado: el
+    /// acento es el rojo vivo de la barra, no el salmón.
+    #[test]
+    fn song_color_is_the_one_of_the_music_bar() {
+        let px = img(&[(0xc8_1030, 200), (0xc0_7868, 500), (0x10_1010, 300)]);
+        let c = super::song_color(&px).unwrap();
+        assert_eq!(c, super::swatches(&px)[0]);
+        let (r, g, b) = split(c);
+        assert!(r > 0.75 && g < 0.2 && b < 0.35, "{c:06x}");
+        assert_eq!(super::song_color(&img(&[(0x80_8080, 400)])), None);
     }
 
     #[test]
@@ -334,6 +276,9 @@ mod palette_tests {
         assert!(r.max(g).max(b) > 0.85);
         let (r, g, b) = split(readable(0xff_f080, true));
         assert!(r.max(g).max(b) < 0.65);
+        // El blanco se oscurece a gris, sin volverse rojo.
+        let (r, g, b) = split(readable(0xff_ffff, true));
+        assert!(r < 0.65 && (r - g).abs() < 0.01 && (g - b).abs() < 0.01);
     }
 }
 

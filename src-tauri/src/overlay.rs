@@ -532,10 +532,9 @@ impl State {
                 }
                 Cmd::Art(url, px, size) => {
                     if url == self.widget.art_url {
-                        // El tono de la barra, para el acento "Song". Hasta que
-                        // llega la carátula sigue el anterior, sin parpadeos.
-                        let song = art::palette(&px).map(|(c, _)| art::readable(c, false));
-                        if Accent::set_song(song) {
+                        // El de la barra de música, para el acento "Song". Hasta
+                        // que llega la carátula sigue el anterior, sin parpadeos.
+                        if Accent::set_song(art::song_color(&px)) {
                             self.theme = Theme::read();
                             crate::media::page_accent();
                             crate::panel::refresh();
@@ -833,6 +832,42 @@ impl Surface {
         self.rt.FillRoundedRectangle(r, &self.brush);
     }
 
+    /// Halo de una pieza encendida (`bars::GLOW`), con fuerza `k`; `s` es la
+    /// escala. Va debajo de ella.
+    unsafe fn halo(&self, r: &D2D1_ROUNDED_RECT, c: D2D1_COLOR_F, k: f32, s: f32) {
+        if !crate::settings::glow() {
+            return;
+        }
+        for (d, a) in crate::bars::GLOW {
+            let (d, q) = (d * s, r.rect);
+            let big = rrect(q.left - d, q.top - d, q.right + d, q.bottom + d, r.radiusX + d);
+            self.fill(&big, D2D1_COLOR_F { a: a * k * c.a, ..c });
+        }
+    }
+
+    /// Luz redonda de color `c` que se apaga hacia `r`.
+    unsafe fn glow(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F, a: f32) {
+        if !crate::settings::glow() {
+            return;
+        }
+        let stop = |position, k: f32| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { a: a * k, ..c } };
+        let stops = [stop(0.0, 1.0), stop(0.45, 0.4), stop(1.0, 0.0)];
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: Vector2 { X: cx, Y: cy },
+            gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+            radiusX: r,
+            radiusY: r,
+        };
+        let e = D2D1_ELLIPSE { point: props.center, radiusX: r, radiusY: r };
+        if let Ok(b) = self
+            .rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .and_then(|s| self.rt.CreateRadialGradientBrush(&raw const props, None, &s))
+        {
+            self.rt.FillEllipse(&raw const e, &b);
+        }
+    }
+
     unsafe fn text(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: D2D1_COLOR_F) {
         self.brush.SetColor(&raw const c);
         self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, l, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -870,7 +905,10 @@ impl Surface {
 
 struct Theme {
     light: bool,
+    /// El de la app: el aviso de Bloq Mayús.
     accent: D2D1_COLOR_F,
+    /// El de la música: el widget (`settings::music_accent`).
+    music: D2D1_COLOR_F,
 }
 
 pub(crate) const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
@@ -905,7 +943,12 @@ impl Theme {
             (true, Accent::Windows) => windows_accent(true),
             (true, _) => art::readable(crate::settings::accent(), true),
         };
-        Self { light, accent: rgba(accent, 1.0) }
+        let music = match (light, crate::settings::song_bars()) {
+            (_, false) => accent,
+            (false, true) => crate::settings::music_accent(),
+            (true, true) => art::readable(crate::settings::music_accent(), true),
+        };
+        Self { light, accent: rgba(accent, 1.0), music: rgba(music, 1.0) }
     }
     fn fg(&self) -> u32 {
         if self.light {
@@ -1074,11 +1117,9 @@ struct Widget {
     relayout: bool,
     /// Barras apoyadas abajo en vez de centradas.
     flat: bool,
-    /// Colores sacados de la carátula (sin ajustar al tema), si tiene color.
-    pal: Option<(u32, u32)>,
-    /// Colores que se pintan ahora: van hacia los de la carátula (o al acento
-    /// de Windows) con un fundido, así el cambio de canción no da un salto.
-    col: [D2D1_COLOR_F; 2],
+    /// Color que se pinta ahora: va hacia el acento de la app con un
+    /// fundido, así el cambio de canción no da un salto.
+    col: D2D1_COLOR_F,
     /// `col` ya tiene un valor (el primer fotograma no se funde desde negro).
     col_set: bool,
     /// Clásico (barras y acento de Windows) o una de las tarjetas One UI:
@@ -1193,8 +1234,7 @@ impl Widget {
             dirty: true,
             relayout: true,
             flat: false,
-            pal: None,
-            col: [rgba(0, 1.0); 2],
+            col: rgba(0, 1.0),
             col_set: false,
             style: WidgetStyle::Dynamic,
             wheel_acc: 0,
@@ -1316,7 +1356,6 @@ impl Widget {
             self.art_url.clone_from(&np.art);
             self.art = None;
             // Sin carátula, de vuelta al acento; con ella, al llegar `set_art`.
-            self.pal = None;
             self.swatch.clear();
             self.fetch_art();
         }
@@ -1363,7 +1402,6 @@ impl Widget {
             &raw const props,
         ) {
             self.art = Some((bmp, size));
-            self.pal = art::palette(px);
             self.swatch = art::swatches(px);
             self.dirty = true;
         }
@@ -1547,18 +1585,17 @@ impl Widget {
             return true;
         }
 
-        // Colores: fundido hacia los de la carátula (unos 0,4 s).
-        let goal = self.goal_colors(theme);
+        // Color: fundido hacia el acento (unos 0,4 s).
+        let goal = theme.music;
         if self.col_set {
             let k = 1.0 - (-dt / 0.12).exp();
-            for (c, g) in self.col.iter_mut().zip(goal) {
-                let d = (c.r - g.r).abs() + (c.g - g.g).abs() + (c.b - g.b).abs();
-                if d > 0.003 {
-                    *c = mix(*c, g, k);
-                    self.dirty = true;
-                } else {
-                    *c = g;
-                }
+            let c = self.col;
+            let d = (c.r - goal.r).abs() + (c.g - goal.g).abs() + (c.b - goal.b).abs();
+            if d > 0.003 {
+                self.col = mix(c, goal, k);
+                self.dirty = true;
+            } else {
+                self.col = goal;
             }
         } else {
             self.col = goal;
@@ -1617,15 +1654,6 @@ impl Widget {
         false
     }
 
-    /// Colores a los que debe llegar el widget: los de la carátula, ajustados
-    /// para leerse sobre la barra; o el acento de la app si no hay.
-    fn goal_colors(&self, theme: &Theme) -> [D2D1_COLOR_F; 2] {
-        match self.pal.filter(|_| self.card()) {
-            Some((a, b)) => [rgba(art::readable(a, theme.light), 1.0), rgba(art::readable(b, theme.light), 1.0)],
-            None => [theme.accent, theme.accent],
-        }
-    }
-
     #[allow(clippy::too_many_lines)]
     unsafe fn draw(&self, gfx: &Gfx, theme: &Theme) {
         if self.idle {
@@ -1644,7 +1672,7 @@ impl Widget {
         // Casi transparente pero no del todo: así todo el rectángulo recibe clics.
         rt.Clear(Some(&rgba(0, 1.0 / 255.0)));
         let pad = (h - 40.0 * s).max(0.0) / 2.0;
-        let [c0, c1] = self.col;
+        let c0 = self.col;
         if self.hover {
             // Al pasar el ratón, el fondo toma el color de la canción.
             let mut tint = if self.card() { mix(rgba(fg, 1.0), c0, 0.7) } else { rgba(fg, 1.0) };
@@ -1723,7 +1751,7 @@ impl Widget {
             let y = if self.flat { f32::midpoint(h, max_h) - min_h } else { (h - min_h) / 2.0 };
             let stops = [
                 D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { a: 0.72 * line, ..c0 } },
-                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { a: 0.72 * line, ..c1 } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { a: 0.72 * line, ..c0 } },
             ];
             if let Ok(coll) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
                 let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -1736,14 +1764,21 @@ impl Widget {
                 }
             }
         }
+        if line < 0.99 {
+            for (i, v) in bars.iter().enumerate() {
+                let bh = min_h + (max_h - min_h) * v;
+                let x = bx + i as f32 * (bw + gap);
+                let y = if self.flat { f32::midpoint(h, max_h) - bh } else { (h - bh) / 2.0 };
+                self.surf.halo(&rrect(x, y, x + bw, y + bh, bw / 2.0), c0, crate::bars::glow(bh / s) * (1.0 - line), s);
+            }
+        }
         for (i, v) in bars.iter().enumerate() {
             let bh = min_h + (max_h - min_h) * v;
             let x = bx + i as f32 * (bw + gap);
             // Centradas, o todas apoyadas en la misma base (la de la barra más alta).
             let y = if self.flat { f32::midpoint(h, max_h) - bh } else { (h - bh) / 2.0 };
-            // Degradado de graves a agudos entre los dos colores de la carátula.
-            // y, según lo fuerte que suene cada una, más oscuro o más claro.
-            let mut c = crate::bars::tone(mix(c0, c1, i as f32 / (n - 1) as f32), bh / s);
+            // Según lo fuerte que suene cada una, más oscuro o más claro.
+            let mut c = crate::bars::tone(c0, bh / s);
             c.a = crate::bars::alpha(bh / s) * (1.0 - line);
             if c.a > 0.005 {
                 self.surf.fill(&rrect(x, y, x + bw, y + bh, bw / 2.0), c);
@@ -1808,7 +1843,8 @@ impl Widget {
             rt.FillGeometry(&g, brush, None);
             rt.DrawGeometry(&g, brush, 1.5 * s, round);
         }
-        brush.SetColor(&raw const theme.accent);
+        self.surf.glow(p(4.0, 0.0).X, cy, 12.0 * s, theme.music, 0.4);
+        brush.SetColor(&raw const theme.music);
         for rad in [4.0f32, 8.0] {
             let at = |i: i32| {
                 let a = (i as f32 / 12.0 - 0.5) * std::f32::consts::FRAC_PI_2;
@@ -1827,12 +1863,14 @@ impl Widget {
             return;
         }
         let s = self.scale;
-        let c = D2D1_COLOR_F { a: pose.bars, ..theme.accent };
+        let c = D2D1_COLOR_F { a: pose.bars, ..theme.music };
         for (i, &(h, y)) in LOGO_BARS.iter().enumerate() {
             let x = cx + (i as f32 - 1.5) * 3.9 * s;
             let half = (h * pose.heights[i]).max(2.6) / 2.0 * s;
             let (y, w) = (cy + y * s, 1.3 * s);
-            self.surf.fill(&rrect(x - w, y - half, x + w, y + half, w), c);
+            let r = rrect(x - w, y - half, x + w, y + half, w);
+            self.surf.halo(&r, c, 0.7, s);
+            self.surf.fill(&r, c);
         }
     }
 
@@ -1851,13 +1889,8 @@ impl Widget {
         let rt = &self.surf.rt;
         let brush = &self.surf.brush;
         let round = self.round.as_ref();
-        // Del mismo color que la línea de tiempo: el primero de la paleta de
-        // la carátula en las tarjetas; si no, el color de la canción.
-        let main = match self.swatch.first() {
-            Some(&c) if self.card() => rgba(c, 1.0),
-            _ => self.col[0],
-        };
-        let c = D2D1_COLOR_F { a, ..main };
+        // Del mismo color que la línea de tiempo.
+        let c = D2D1_COLOR_F { a, ..self.col };
         // Altavoz: cuerpo y cono.
         brush.SetColor(&rgba(fg, 0.9 * a));
         let body = rrect(x0, cy - 2.5 * s, x0 + 3.0 * s, cy + 2.5 * s, 0.6 * s);
@@ -1877,8 +1910,9 @@ impl Widget {
         brush.SetColor(&rgba(fg, 0.22 * a));
         rt.DrawLine(Vector2 { X: bx0, Y: cy }, Vector2 { X: bx1, Y: cy }, brush, 4.0 * s, round);
         if v > 0.0 {
-            brush.SetColor(&raw const c);
             let xe = bx0 + (bx1 - bx0) * v.clamp(0.0, 1.0);
+            self.surf.halo(&rrect(bx0 - 2.0 * s, cy - 2.0 * s, xe + 2.0 * s, cy + 2.0 * s, 2.0 * s), c, 1.0, s);
+            brush.SetColor(&raw const c);
             rt.DrawLine(Vector2 { X: bx0, Y: cy }, Vector2 { X: xe.max(bx0 + 0.5), Y: cy }, brush, 4.0 * s, round);
         }
         if let Some(t) = &pct {
@@ -1990,7 +2024,7 @@ impl Widget {
         let l = card_layout(s);
         rt.BeginDraw();
         rt.Clear(Some(&rgba(0, 1.0 / 255.0)));
-        let c0 = self.col[0];
+        let c0 = self.col;
 
         // Fondo transparente: solo se marca un poco al pasar el ratón.
         let (ct, cb) = ((h - CARD_H * s) / 2.0, f32::midpoint(h, CARD_H * s));
@@ -2055,12 +2089,16 @@ impl Widget {
         let r = 4.5 * s;
         let frac = (self.np.dur > 0.0).then(|| (self.shown_position() / self.np.dur) as f32);
         let xt = frac.map_or(l.x1, |f| l.x0 + r + (l.x1 - l.x0 - 2.0 * r) * f);
-        let pal: Vec<D2D1_COLOR_F> = if self.swatch.is_empty() {
+        // El principal es siempre el acento; los demás, de la carátula solo si
+        // el acento es el de la canción.
+        let pal: Vec<D2D1_COLOR_F> = if self.swatch.is_empty() || !Accent::from_cover() {
             let cream = mix(c0, rgba(0x00ff_ffff, 1.0), 0.75);
             vec![c0, mix(c0, rgba(0x00ff_ffff, 1.0), 0.3), c0, mix(c0, rgba(0, 1.0), 0.2), cream]
         } else {
-            self.swatch.iter().map(|&c| rgba(c, 1.0)).collect()
+            std::iter::once(c0).chain(self.swatch.iter().skip(1).map(|&c| rgba(c, 1.0))).collect()
         };
+        // El halo de lo escuchado, debajo de todo; el punto va sin halo.
+        self.surf.halo(&rrect(l.x0, base - 2.0 * s, xt.max(l.x0 + 4.0 * s), base + 2.0 * s, 2.0 * s), pal[0], 1.0, s);
         if self.style == WidgetStyle::V2 {
             let max_h = (base - (ct + 19.0 * s)).max(6.0 * s);
             self.draw_swell(gfx, fg, (l.x0, xt, l.x1), (base, max_h), frac.is_some(), pal[0]);
@@ -2643,6 +2681,7 @@ impl Osd {
         let pill_w = (18.0 + 22.0 * pose.accent) * s;
         let px = m + (cw - pill_w) / 2.0;
         let pill = rrect(px, m + ch - 9.0 * s, px + pill_w, m + ch - 6.0 * s, 1.5 * s);
+        self.surf.halo(&pill, self.accent, pose.accent, s);
         self.surf.fill(&pill, mix(rgba(fg, 0.3), self.accent, pose.accent));
 
         // Candado en unidades propias (caja de ~16 x 16), escalado a la pantalla.
@@ -2829,7 +2868,7 @@ mod shots {
                 if w.card() {
                     w.set_art("", &px, 32);
                 }
-                w.col = w.goal_colors(&theme);
+                w.col = theme.music;
                 w.title = gfx.layout("Song title", &gfx.ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, TEXT_W);
                 w.artist = gfx.layout("Artist", &gfx.ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, TEXT_W);
                 w.surf.resize(if idle { IDLE_W } else { crate::mixer::W } as i32, 48);

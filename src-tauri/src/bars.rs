@@ -22,10 +22,19 @@ pub const WIDTH: f32 = COUNT as f32 * (BAR_W + BAR_GAP) - BAR_GAP;
 /// Alto con todo el volumen; en silencio, un puntito (tan alto como ancho).
 pub const MAX_H: f32 = 24.0;
 
+/// Halo de lo que va encendido en el acento, por capas: cuánto sobresale
+/// (DIP) y su opacidad. El mismo en el mezclador, el widget y el buscador.
+pub const GLOW: [(f32, f32); 3] = [(4.0, 0.07), (2.4, 0.12), (1.1, 0.22)];
+
+/// Fuerza del halo de una barra de `h` DIP: más cuanto más fuerte suena.
+pub fn glow(h: f32) -> f32 {
+    0.35 + 0.65 * loudness(h)
+}
+
 /// Opacidad de una barra de `h` DIP de alto: brilla más cuanto más sube.
 /// La misma en el widget y en el mezclador.
 pub fn alpha(h: f32) -> f32 {
-    0.72 + 0.28 * loudness(h)
+    0.86 + 0.14 * loudness(h)
 }
 
 /// Lo fuerte que suena una barra de `h` DIP: 0 = puntito, 1 = a tope.
@@ -38,8 +47,8 @@ fn loudness(h: f32) -> f32 {
 pub fn tone(c: D2D1_COLOR_F, h: f32) -> D2D1_COLOR_F {
     let k = loudness(h);
     let f = |v: f32| {
-        let low = v * 0.84;
-        let high = v + (1.0 - v) * 0.38;
+        let low = v * 0.92;
+        let high = v + (1.0 - v) * 0.15;
         low + (high - low) * k
     };
     D2D1_COLOR_F { r: f(c.r), g: f(c.g), b: f(c.b), a: c.a }
@@ -266,7 +275,7 @@ mod tests {
 
     #[test]
     fn taller_bars_shine_more() {
-        assert!((alpha(BAR_W) - 0.72).abs() < 1e-5 && (alpha(MAX_H) - 1.0).abs() < 1e-5);
+        assert!((alpha(BAR_W) - 0.86).abs() < 1e-5 && (alpha(MAX_H) - 1.0).abs() < 1e-5);
         assert!(alpha(10.0) < alpha(18.0));
     }
 

@@ -1,6 +1,6 @@
 /*
  * Tema de MusicRG. Se inyecta sobre music.apple.com.
- * Para personalizarlo sin recompilar, crea %APPDATA%\MusicRG\theme.css:
+ * Para personalizarlo sin recompilar, crea %APPDATA%\RG Tools\theme.css:
  * lo que pongas ahí se aplica después de este archivo y tiene prioridad.
  */
 
@@ -14,7 +14,9 @@
 
   /* Variables propias de Apple Music web. */
   --keyColor: var(--rg-accent) !important;
-  --keyColorBG: var(--rg-accent) !important;
+  /* Fondo de botones con texto blanco: el acento, salvo si es casi blanco,
+     que baja a gris para que el texto se lea. */
+  --keyColorBG: oklch(from var(--rg-accent) calc(l - max(0, l - 0.9) * 4) c h) !important;
   --pageBG: var(--rg-bg) !important;
   --navSidebarBG: var(--rg-bg) !important;
   --playerBackground: var(--rg-surface) !important;
@@ -76,6 +78,9 @@ body {
 }
 
 :root {
+  /* El acento o, con "Song colors on music bars", el de la canción
+     (--rg-music lo pone shell.js). Registrada aparte para que se funda. */
+  --rg-art-accent: var(--rg-music, var(--rg-accent));
   transition:
     --rg-art-bg 0.7s ease,
     --rg-art-accent 0.7s ease;
@@ -83,7 +88,7 @@ body {
 
 html.rg-dyn.rg-art .chrome-player {
   --keyColor: var(--rg-art-accent) !important;
-  --keyColorBG: var(--rg-art-accent) !important;
+  --keyColorBG: oklch(from var(--rg-art-accent) calc(l - max(0, l - 0.9) * 4) c h) !important;
 }
 
 html.rg-dyn.rg-art .chrome-player::before {

@@ -18,14 +18,33 @@
   // regla), así el theme.css del usuario, que va después, sigue mandando. Se
   // guarda para las recargas junto a la marca de esta ventana (color@momento).
   const BAKED_ACCENT = __RG_ACCENT__;
+  // El acento es el de la canción: las olas llevan los tonos de la carátula.
+  // Con un color fijo, todas son de ese color.
+  let fromCover = __RG_FROM_COVER__;
+  // Color solo de la barra de música (el de la canción); vacío = el acento.
+  const paintMusic = (c) => {
+    const st = document.documentElement && document.documentElement.style;
+    if (!st) return;
+    if (/^#[0-9a-f]{6}$/.test(c || "")) st.setProperty("--rg-music", c);
+    else st.removeProperty("--rg-music");
+  };
+  let music = __RG_MUSIC__;
+  let glowOn = __RG_GLOW__; // halo de luz en la barra de música
   const paintAccent = (c) => {
     const rule = sheet && [...sheet.cssRules].find((r) => r.style && r.style.getPropertyValue("--rg-accent"));
     if (rule && /^#[0-9a-f]{6}$/.test(c)) rule.style.setProperty("--rg-accent", c);
   };
   try {
-    const [c, over] = (localStorage.getItem("rg-accent") || "").split("|");
-    if (c && over === BAKED_ACCENT) paintAccent(c);
+    const [c, over, song, m, g] = (localStorage.getItem("rg-accent") || "").split("|");
+    if (c && over === BAKED_ACCENT) {
+      paintAccent(c);
+      fromCover = song === "true";
+      music = m;
+      glowOn = g !== "false";
+    }
   } catch (_) {}
+  paintMusic(music);
+  document.addEventListener("DOMContentLoaded", () => paintMusic(music));
 
   // Ventana sin foco u oculta => se pausan animaciones y vídeos mudos
   // (las carátulas animadas); el audio no se toca.
@@ -95,10 +114,14 @@
     },
     // Rust avisa cuando el estilo del widget cambia (bandeja, ajustes o
     // Ctrl + rueda): "classic", "dynamic" o "v2" (o true/false, como antes).
-    setAccent(c) {
+    setAccent(c, song, m, g) {
       paintAccent(c);
+      music = m || "";
+      glowOn = g !== false;
+      paintMusic(music);
+      fromCover = !!song;
       try {
-        localStorage.setItem("rg-accent", `${c}|${BAKED_ACCENT}`);
+        localStorage.setItem("rg-accent", `${c}|${BAKED_ACCENT}|${fromCover}|${music}|${glowOn}`);
       } catch (_) {}
       wave.kick();
     },
@@ -310,15 +333,10 @@
     const bg = { ...list[0] };
     bg.l = Math.min(bg.l, 0.2);
     bg.s = Math.min(bg.s, 0.65);
-    // Acento: el más vivo de los cinco, aclarado para destacar sobre el fondo.
+    // El más vivo de los cinco da el tono de las olas grises.
     const vivid = list.reduce((a, b) => (b.c > a.c ? b : a));
     const st = root.style;
     st.setProperty("--rg-art-bg", css(bg));
-    if (vivid.c > 0.12) {
-      st.setProperty("--rg-art-accent", css({ ...vivid, s: Math.max(vivid.s, 0.55), l: Math.min(Math.max(vivid.l, 0.62), 0.74) }));
-    } else {
-      st.setProperty("--rg-art-accent", "var(--rg-accent)");
-    }
     // Cinco colores para las olas: los de Apple, vivos y claros para que se
     // vean sobre el fondo oscuro; los grises, color crema. El último (el más
     // claro) es la cuña de debajo.
@@ -388,7 +406,6 @@
       }
       waves.push(cream ? { ...cream, l: Math.max(cream.l, 0.82) } : { ...waves[0], s: 0.5, l: 0.86 });
       wave.colors(waves.map(css));
-      document.documentElement.style.setProperty("--rg-art-accent", css(waves[0]));
       wave.kick();
     } catch (_) {}
   };
@@ -514,8 +531,7 @@
     };
     const accent = () => {
       const s = getComputedStyle(document.documentElement);
-      const art = document.documentElement.classList.contains("rg-art");
-      return (art && s.getPropertyValue("--rg-art-accent").trim()) || s.getPropertyValue("--rg-accent").trim() || "#ff4d6d";
+      return s.getPropertyValue("--rg-music").trim() || s.getPropertyValue("--rg-accent").trim() || "#ff4d6d";
     };
     const smooth = (a, b, x) => {
       const k = Math.min(1, Math.max(0, (x - a) / (b - a)));
@@ -538,6 +554,13 @@
       const q = rgbOf(b);
       const c = p.map((v, i) => Math.round(v + (q[i] - v) * k));
       return `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+    };
+
+    // Halo del acento, como el del widget y el mezclador.
+    const glow = (c) => {
+      if (!glowOn) c = "transparent";
+      ctx.shadowColor = c;
+      ctx.shadowBlur = c === "transparent" ? 0 : 8 * (devicePixelRatio || 1);
     };
 
     const drawSwell = (x0, x, base, pal) => {
@@ -572,12 +595,14 @@
           ctx.fill();
         }
       }
+      glow(main);
       ctx.strokeStyle = main;
       ctx.lineWidth = line;
       ctx.beginPath();
       ctx.moveTo(x0 + line / 2, base);
       ctx.lineTo(Math.max(x, x0 + line / 2), base);
       ctx.stroke();
+      glow("transparent"); // el punto, sin halo
       ctx.beginPath();
       ctx.arc(x, base, r, 0, Math.PI * 2);
       ctx.fillStyle = main;
@@ -603,7 +628,8 @@
       const x0 = 1;
       const x = r + 2 + (w - 2 * r - 4) * progress();
       const main = accent();
-      const pal = colors.length ? colors : [main, main, main, main, main];
+      // El principal es siempre el acento, el mismo del widget y el mezclador.
+      const pal = fromCover && colors.length ? [main, ...colors.slice(1)] : [main, main, main, main, main];
       ctx.lineCap = "round";
 
       if (style === "v2") {
@@ -657,6 +683,7 @@
       }
 
       // La base: gruesa desde el principio, del color principal.
+      glow(pal[0]);
       ctx.fillStyle = pal[0];
       ctx.beginPath();
       ctx.moveTo(x0, base - 1.4);
@@ -667,6 +694,7 @@
       ctx.fill();
 
       // El punto: del color principal con un anillo claro, sin halo.
+      glow("transparent");
       ctx.beginPath();
       ctx.arc(x, base, 4.5, 0, Math.PI * 2);
       ctx.fillStyle = pal[0];

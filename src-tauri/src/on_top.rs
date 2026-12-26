@@ -1,8 +1,7 @@
 //! "Always on top": la ventana del reproductor se queda por encima de las
 //! demás, para usarla de minirreproductor mientras trabajas.
 //!
-//! Se activa desde la bandeja o con la chincheta de la barra de la ventana
-//! (`shell.js`); las dos cosas muestran siempre el mismo estado. Mientras la
+//! Se activa con la chincheta de la barra de la ventana (`shell.js`). Mientras la
 //! ventana está maximizada no se aplica: taparía todo lo demás. Al
 //! restaurarla vuelve sola.
 

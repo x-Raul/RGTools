@@ -1,4 +1,4 @@
-//! `%APPDATA%\MusicRG\ai.json`: qué motor y qué modelos usa la IA local.
+//! `%APPDATA%\RG Tools\ai.json`: qué motor y qué modelos usa la IA local.
 //!
 //! Cambiar de modelo o de motor es editar este archivo y reiniciar MusicRG;
 //! no hace falta tocar código. Si no existe se crea con lo instalado en
@@ -86,7 +86,7 @@ pub struct SpeechCfg {
 const ROOT: &str = "S:\\MusicRG-AI";
 
 pub fn path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("MusicRG").join("ai.json"))
+    std::env::var_os("APPDATA").map(|d| crate::settings::data_dir(std::path::Path::new(&d)).join("ai.json"))
 }
 
 /// Lee `ai.json`; si no existe, lo crea con los valores por defecto.

@@ -1,10 +1,10 @@
-//! Ajustes en `%APPDATA%\MusicRG\settings.json`. Se cambian desde la
+//! Ajustes en `%APPDATA%\RG Tools\settings.json`. Se cambian desde la
 //! ventana de ajustes o el menú de la bandeja; `widget_offset` solo a mano,
 //! por si el widget choca con algo, y `screen_off_minutes` también a mano
 //! (minutos de "Screen care").
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
@@ -98,7 +98,7 @@ impl WidgetStyle {
         ACTIVE_STYLE.store(i as u8, Ordering::Relaxed);
     }
 
-    /// Usa los colores de la carátula (todos menos el clásico).
+    /// Se pinta como tarjeta con olas (todos menos el clásico).
     pub fn colorful(self) -> bool {
         self != Self::Classic
     }
@@ -116,6 +116,39 @@ pub fn accent() -> u32 {
     ACTIVE_ACCENT.load(Ordering::Relaxed)
 }
 
+/// "Song colors on music bars": el mezclador, el widget y la barra del
+/// reproductor llevan el color de la canción aunque el acento sea otro.
+static SONG_BARS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_song_bars(on: bool) {
+    SONG_BARS.store(on, Ordering::Relaxed);
+}
+
+pub fn song_bars() -> bool {
+    SONG_BARS.load(Ordering::Relaxed)
+}
+
+/// "Glow": lo encendido en el acento lleva un halo de luz.
+static GLOW: AtomicBool = AtomicBool::new(true);
+
+pub fn set_glow(on: bool) {
+    GLOW.store(on, Ordering::Relaxed);
+}
+
+pub fn glow() -> bool {
+    GLOW.load(Ordering::Relaxed)
+}
+
+/// El color de lo que es música (mezclador, widget y barra del reproductor):
+/// el acento de la app o, con `song_bars`, el de la canción.
+pub fn music_accent() -> u32 {
+    if song_bars() {
+        SONG_RGB.load(Ordering::Relaxed)
+    } else {
+        accent()
+    }
+}
+
 /// Color de acento de toda la app: mezclador, widget, ajustes, buscador y
 /// página del reproductor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,8 +157,10 @@ pub enum Accent {
     Red,
     Orange,
     Yellow,
-    Green,
-    Blue,
+    /// Antes verde: en los ajustes guardados sigue siendo "green".
+    White,
+    /// Antes azul: en los ajustes guardados sigue siendo "blue".
+    Indigo,
     Purple,
     Pink,
     /// El que tenga puesto Windows.
@@ -139,8 +174,8 @@ impl Accent {
         Self::Red,
         Self::Orange,
         Self::Yellow,
-        Self::Green,
-        Self::Blue,
+        Self::White,
+        Self::Indigo,
         Self::Purple,
         Self::Pink,
         Self::Windows,
@@ -153,8 +188,8 @@ impl Accent {
             Self::Red => "red",
             Self::Orange => "orange",
             Self::Yellow => "yellow",
-            Self::Green => "green",
-            Self::Blue => "blue",
+            Self::White => "green",
+            Self::Indigo => "blue",
             Self::Purple => "purple",
             Self::Pink => "pink",
             Self::Windows => "windows",
@@ -166,12 +201,12 @@ impl Accent {
     pub fn rgb(self) -> u32 {
         match self {
             Self::Red => Self::DEFAULT_RGB,
-            Self::Orange => 0x00ff_8a3d,
-            Self::Yellow => 0x00f5_c542,
-            Self::Green => 0x003d_dc84,
-            Self::Blue => 0x004c_c2ff,
-            Self::Purple => 0x00a6_78ff,
-            Self::Pink => 0x00ff_6ac1,
+            Self::Orange => 0x00ff_7a1a,
+            Self::Yellow => 0x00ff_d21f,
+            Self::White => 0x00ff_ffff,
+            Self::Indigo => 0x005b_3dff,
+            Self::Purple => 0x00a8_55ff,
+            Self::Pink => 0x00ff_4fc0,
             Self::Windows => crate::overlay::windows_accent(false),
             Self::Song => SONG_RGB.load(Ordering::Relaxed),
         }
@@ -189,15 +224,21 @@ impl Accent {
         ACTIVE_ACCENT.store(self.rgb(), Ordering::Relaxed);
     }
 
+    /// Las olas pueden llevar los demás tonos de la carátula: solo si su
+    /// color es el de la canción. Con un color fijo, todo es de ese color.
+    pub fn from_cover() -> bool {
+        Self::active() == Self::Song || song_bars()
+    }
+
     /// Anota el color de la canción (`None`: carátula gris, el rojo por
-    /// defecto). `true` si con eso cambió el acento de la app.
+    /// defecto). `true` si con eso cambió algún color de los que se pintan.
     pub fn set_song(c: Option<u32>) -> bool {
+        let was = (accent(), music_accent());
         SONG_RGB.store(c.unwrap_or(Self::DEFAULT_RGB), Ordering::Relaxed);
-        if Self::active() != Self::Song {
-            return false;
+        if Self::active() == Self::Song {
+            ACTIVE_ACCENT.store(Self::Song.rgb(), Ordering::Relaxed);
         }
-        let new = Self::Song.rgb();
-        ACTIVE_ACCENT.swap(new, Ordering::Relaxed) != new
+        (accent(), music_accent()) != was
     }
 }
 
@@ -256,6 +297,10 @@ pub struct Settings {
     pub others: bool,
     /// Barras del widget apoyadas abajo en vez de centradas.
     pub flat: bool,
+    /// La música, del color de la canción; el acento, para el resto.
+    pub song_bars: bool,
+    /// Halo de luz en lo encendido.
+    pub glow: bool,
     /// Estilo del widget y de la barra del reproductor. Antes era una casilla
     /// (`dynamic_style`), que se sigue leyendo y escribiendo.
     pub style: WidgetStyle,
@@ -287,6 +332,8 @@ impl Default for Settings {
             caps: true,
             others: true,
             flat: false,
+            song_bars: false,
+            glow: true,
             style: WidgetStyle::Dynamic,
             accent: Accent::Red,
             keep_awake: false,
@@ -446,8 +493,42 @@ fn minutes_from_json(v: &Value) -> u32 {
     v["screen_off_minutes"].as_u64().map_or(SCREEN_OFF_DEFAULT, |m| m.clamp(1, 240) as u32)
 }
 
+/// Carpeta de los ajustes dentro de `%APPDATA%`, y la que usaba la app cuando
+/// se llamaba `MusicRG`. La de instalación (`%LOCALAPPDATA%\MusicRG`) no
+/// cambia: de ella dependen el actualizador y el arranque con Windows.
+const DIR: &str = "RG Tools";
+const OLD_DIR: &str = "MusicRG";
+
+/// Dónde están los ajustes, el tema y `ai.json`. Si la carpeta antigua no se
+/// pudo renombrar (`migrate_dir`), sigue siendo esa: nunca se pierde nada.
+pub fn data_dir(dir: &std::path::Path) -> PathBuf {
+    let (new, old) = (dir.join(DIR), dir.join(OLD_DIR));
+    if !new.is_dir() && old.is_dir() { old } else { new }
+}
+
+/// Pasa la carpeta antigua a la nueva, una vez, al arrancar. Si ya existen las
+/// dos, lleva solo lo que falte en la nueva, sin pisar ni borrar nada.
+pub fn migrate_dir(dir: &std::path::Path) {
+    let (new, old) = (dir.join(DIR), dir.join(OLD_DIR));
+    if !old.is_dir() {
+        return;
+    }
+    if !new.exists() {
+        let _ = std::fs::rename(&old, &new);
+        return;
+    }
+    for e in std::fs::read_dir(&old).into_iter().flatten().flatten() {
+        let to = new.join(e.file_name());
+        if !to.exists() {
+            let _ = std::fs::rename(e.path(), to);
+        }
+    }
+    // Solo se borra si quedó vacía.
+    let _ = std::fs::remove_dir(&old);
+}
+
 fn path(dir: &std::path::Path) -> PathBuf {
-    dir.join("MusicRG").join("settings.json")
+    data_dir(dir).join("settings.json")
 }
 
 /// Un ajuste se cambia leyendo, tocando y escribiendo el archivo entero: de
@@ -509,6 +590,8 @@ pub fn load(dir: &std::path::Path) -> Settings {
     FLAT.store(s.flat, Ordering::Relaxed);
     s.style.activate();
     s.accent.activate();
+    set_song_bars(s.song_bars);
+    set_glow(s.glow);
     s
 }
 
@@ -546,6 +629,8 @@ fn from_json(v: &Value) -> Settings {
         caps: flag("caps_lock_toast", d.caps),
         others: flag("other_apps", d.others),
         flat: flag("flat_bars", d.flat),
+        song_bars: flag("song_bars", d.song_bars),
+        glow: flag("glow", d.glow),
         style,
         accent,
         keep_awake: flag("keep_awake", d.keep_awake),
@@ -578,6 +663,8 @@ pub fn save(dir: &std::path::Path, s: Settings) {
         v["caps_lock_toast"] = json!(s.caps);
         v["other_apps"] = json!(s.others);
         v["flat_bars"] = json!(s.flat);
+        v["song_bars"] = json!(s.song_bars);
+        v["glow"] = json!(s.glow);
         v["widget_style"] = json!(s.style.key());
         v["accent"] = json!(s.accent.key());
         // Para versiones anteriores, que solo conocen la casilla.
@@ -693,13 +780,13 @@ mod tests {
     fn reads_every_option() {
         let v = json!({
             "widget": false, "caps_lock_toast": false, "other_apps": false,
-            "flat_bars": true, "dynamic_style": false, "keep_awake": true, "screen_care": true,
+            "flat_bars": true, "song_bars": true, "glow": false, "dynamic_style": false, "keep_awake": true, "screen_care": true,
             "always_on_top": true, "taskbar_style": "blur", "timer_mode": "auto",
             "player": "off",
         });
         let s = from_json(&v);
         assert!(
-            !s.widget && !s.caps && !s.others && s.flat && s.keep_awake && s.screen_care && s.on_top
+            !s.widget && !s.caps && !s.others && s.flat && s.song_bars && !s.glow && s.keep_awake && s.screen_care && s.on_top
         );
         assert_eq!(s.style, WidgetStyle::Classic);
         assert_eq!(s.taskbar, TaskbarStyle::Blur);
@@ -731,11 +818,22 @@ mod tests {
 
     #[test]
     fn song_accent_follows_the_cover_only_when_picked() {
-        Accent::Green.activate();
+        Accent::White.activate();
         assert!(!Accent::set_song(Some(0x0012_3456)));
-        assert_eq!(super::accent(), Accent::Green.rgb());
+        assert_eq!(super::accent(), Accent::White.rgb());
+        assert!(!Accent::from_cover());
+        // Con `song_bars`, la música sigue la canción y el resto no.
+        super::set_song_bars(true);
+        assert!(Accent::from_cover());
+        assert_eq!((super::accent(), super::music_accent()), (Accent::White.rgb(), 0x0012_3456));
+        assert!(Accent::set_song(Some(0x0011_2233)));
+        assert_eq!((super::accent(), super::music_accent()), (Accent::White.rgb(), 0x0011_2233));
+        super::set_song_bars(false);
+        assert_eq!(super::music_accent(), super::accent());
+        Accent::set_song(Some(0x0012_3456));
         // Al elegirlo toma ya el color de lo que suena.
         Accent::Song.activate();
+        assert!(Accent::from_cover());
         assert_eq!(super::accent(), 0x0012_3456);
         assert!(!Accent::set_song(Some(0x0012_3456)));
         assert!(Accent::set_song(Some(0x0065_4321)));
@@ -804,8 +902,31 @@ mod tests {
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("musicrg-settings-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(dir.join("MusicRG"));
+        let _ = std::fs::create_dir_all(dir.join(super::DIR));
         dir
+    }
+
+    #[test]
+    fn the_old_folder_moves_without_losing_anything() {
+        let dir = temp_dir("move");
+        let (new, old) = (dir.join(super::DIR), dir.join(super::OLD_DIR));
+        let _ = std::fs::remove_dir(&new);
+        let _ = std::fs::create_dir_all(&old);
+        let _ = std::fs::write(old.join("settings.json"), "{ \"widget_offset\": 200 }");
+        let _ = std::fs::write(old.join("ai.json"), "{}");
+        // Sin migrar (o si no se pudo), se sigue leyendo la antigua.
+        assert_eq!(super::read(&dir)["widget_offset"], 200);
+        super::migrate_dir(&dir);
+        assert!(!old.exists() && new.join("ai.json").is_file());
+        assert_eq!(super::read(&dir)["widget_offset"], 200);
+        // Con las dos, manda la nueva y lo repetido se queda donde estaba.
+        let _ = std::fs::create_dir_all(&old);
+        let _ = std::fs::write(old.join("settings.json"), "{ \"widget_offset\": 1 }");
+        let _ = std::fs::write(old.join("theme.css"), "a{}");
+        super::migrate_dir(&dir);
+        assert_eq!(super::read(&dir)["widget_offset"], 200);
+        assert!(new.join("theme.css").is_file() && old.join("settings.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

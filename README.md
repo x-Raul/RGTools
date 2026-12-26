@@ -59,10 +59,10 @@ Para desinstalarla: *Configuración → Aplicaciones → RG Tools → Desinstala
 | Abrir la app | Carga Apple Music. Inicias sesión con tu Apple ID como en la web, y la sesión se queda guardada. |
 | Cerrar la ventana (✕) | La ventana se esconde en la bandeja del sistema y **la música sigue sonando**. |
 | Abrir la app, o clic izquierdo en el icono de la bandeja | Abre RG Tools (los ajustes). La música se carga al pedirla: **Music** en la bandeja, la nota del mezclador o el título **Music service** en RG Tools. |
-| Clic derecho en el icono de la bandeja | Abre un menú con **Play / Pause**, **Next**, **Previous**, **Pinned** (tus elementos de *Destacar*, para ponerlos a sonar), **Widget ›** (Taskbar widget, Show other apps, Flat audio bars, el estilo Classic / Dynamic / Pro, Caps Lock toast y el fondo de la barra: Windows, Clear o Blur), **Screen & power ›** (Keep PC awake y los minutos de Screen care, u Off), **Always on top**, **Volume mixer…**, **Music** (abre el servicio de música elegido), **Check for updates** y **Quit**. |
+| Clic derecho en el icono de la bandeja | Abre un menú con **Play / Pause**, **Next**, **Previous**, **Pinned** (tus elementos de *Destacar*, para ponerlos a sonar), **Music** (abre el servicio de música elegido), **Check for updates** (con la versión instalada) y **Quit**. |
 | Iniciar con Windows | Al arrancar el PC solo se encienden el widget, el aviso de Bloq Mayús y la bandeja (unos 5 MB). Apple Music se carga cuando abres la ventana o eliges algo de **Pinned**. |
 | Clic en el widget de la barra de tareas | Abre el mezclador de volumen, con lo que suena arriba (ver [Mezclador de volumen](#mezclador-de-volumen)); otro clic lo cierra. Su botón **Open RG** abre los ajustes y el de la nota, el servicio de música. |
-| Chincheta de la barra de la ventana (o **Always on top** en la bandeja) | La ventana se queda por encima de las demás, para usarla de minirreproductor. Mientras está maximizada no se aplica. |
+| Chincheta de la barra de la ventana | La ventana se queda por encima de las demás, para usarla de minirreproductor. Mientras está maximizada no se aplica. |
 | Volver a abrir RG Tools con la app ya en marcha | No arranca otra copia: muestra la que ya estaba abierta. |
 | Teclas multimedia / control de medios de Windows | Funcionan, porque la web de Apple Music usa la Media Session API. |
 | Salir del todo | Clic derecho en la bandeja → **Quit**. |
@@ -85,10 +85,10 @@ Mientras suena música aparece encima de la barra de tareas, a la izquierda, con
 - **Aparece** al darle a play y, al pausar o acabarse la música, se encoge con un fundido a un **botón de volumen** (un altavoz): clic para abrir el mezclador aunque no suene nada (el altavoz se convierte un instante en las barras del logo), rueda para el volumen. Espera menos de un segundo antes de cambiar para no parpadear entre canciones.
 - **Las barras siguen el audio real** de RG Tools. Son 14 bandas de frecuencia, de graves a la izquierda a agudos a la derecha. Solo se oye a RG Tools: si suena otra cosa en el PC, las barras no se mueven por eso.
 - **También muestra lo que suena en otras apps**: un vídeo de YouTube en el navegador, Spotify, VLC… cualquier app que aparezca en los controles multimedia de Windows (el panel del volumen). Si RG Tools está sonando tiene prioridad; si está parada, el widget enseña la otra app con su título, artista (o canal) y carátula. En ese caso las barras siguen todo el audio del PC menos RG Tools. Al hacer clic se abre igual el mezclador, con esa app en la tarjeta de arriba para pausarla o pasar de canción. Se puede desactivar con **Show other apps in widget**.
-- **Progreso con olas de colores**, como el reproductor de One UI 9: la parte escuchada de la canción lleva unas cinco olas translúcidas superpuestas, cada una de un color sacado de la carátula, que recorren toda la parte escuchada desde el principio, cambian de forma rápido pero sin saltos y suben o bajan con el audio (cada ola sigue un grupo de bandas, de graves a agudos). Debajo va una base gruesa del color principal hasta el punto de la posición, que lleva un anillo claro. Play/pausa va suelto y siguiente, en un círculo tenue. Si la portada es casi gris, usa tonos del color de acento.
+- **Progreso con olas de colores**, como el reproductor de One UI 9: la parte escuchada de la canción lleva unas cinco olas translúcidas superpuestas, con los colores de la carátula si el acento es **Song** (si no, tonos del acento), que recorren toda la parte escuchada desde el principio, cambian de forma rápido pero sin saltos y suben o bajan con el audio (cada ola sigue un grupo de bandas, de graves a agudos). Debajo va una base gruesa del color principal hasta el punto de la posición, que lleva un anillo claro. Play/pausa va suelto y siguiente, en un círculo tenue. Si la portada es casi gris, usa tonos del color de acento.
 - **Botones play/pausa y siguiente** que funcionan: con RG Tools mandan la orden a Apple Music; con otra app, a sus controles de Windows. Al pulsar uno, el widget no se esconde durante unos segundos aunque hayas pausado. Clic en la carátula o el texto abre RG Tools.
 - **Estilo Pro: las olas del reproductor de One UI 9**, sacadas de vídeos del teléfono: cinco capas rellenas y sin contorno; detrás, altas, del color de la canción y grises; delante, blancas, más bajas y más lentas. El punto es un aro blanco relleno del color y, tras un hueco, lo que falta es una línea igual de gruesa. Se ve igual en el widget, en el mezclador y en la barra del reproductor de la app.
-- **Tres estilos**: **Classic** (título y artista en dos líneas y barras del color de acento que llenan el widget), **Dynamic** (las olas de arriba) y **Pro** (las olas de One UI 9). El mezclador dibuja su línea de tiempo con el mismo efecto y los mismos colores que el widget. Se eligen en **Settings… → Widget style**, en el menú **Widget ›** de la bandeja (**Style: Classic / Dynamic / Pro**) o con **Ctrl + rueda del ratón encima del widget** (hacia abajo, el siguiente; hacia arriba, el anterior). Se guarda en `settings.json` (`"widget_style": "classic" | "dynamic" | "v2"`; `"v1"`, que ya no existe, pasa a `"v2"`; se sigue escribiendo también la casilla vieja `dynamic_style` para versiones anteriores, y si solo está esa, se respeta). La barra del reproductor de la app sigue el mismo estilo; Classic quita las olas y los colores de la carátula.
+- **Tres estilos**: **Classic** (título y artista en dos líneas y barras del color de acento que llenan el widget), **Dynamic** (las olas de arriba) y **Pro** (las olas de One UI 9). El mezclador dibuja su línea de tiempo con el mismo efecto y los mismos colores que el widget. Se eligen en **Settings… → Widget style** o con **Ctrl + rueda del ratón encima del widget** (hacia abajo, el siguiente; hacia arriba, el anterior). Se guarda en `settings.json` (`"widget_style": "classic" | "dynamic" | "v2"`; `"v1"`, que ya no existe, pasa a `"v2"`; se sigue escribiendo también la casilla vieja `dynamic_style` para versiones anteriores, y si solo está esa, se respeta). La barra del reproductor de la app sigue el mismo estilo; Classic quita las olas y los colores de la carátula.
 - **Rueda del ratón encima del widget = volumen de Windows** (la salida por defecto), en pasos del 2 % como las teclas de volumen; si estaba silenciado, al subir se quita el silencio. Durante un segundo el texto se cambia por un altavoz, una barra y el porcentaje, y luego vuelve con un fundido. Con **Ctrl** la rueda cambia de estilo en vez de volumen.
 - **Rueda sin foco:** la rueda va a la ventana activa, y el widget nunca lo es. Por eso, solo mientras el ratón está encima del widget, RG Tools pone un hook de ratón de bajo nivel que se queda la rueda (la barra de tareas no la ve) y deja pasar todo lo demás; al salir el ratón, lo quita.
 - Se adapta al escalado de pantalla (100 %, 125 %, 150 %…).
@@ -96,7 +96,7 @@ Mientras suena música aparece encima de la barra de tareas, a la izquierda, con
 - **Se esconde solo** con juegos, vídeos o presentaciones a pantalla completa, con la barra en vertical o con la barra en auto-ocultar mientras está escondida.
 - Al pasar el ratón se ilumina un poco, y con un clic se abre RG Tools.
 
-Si choca con algo de tu barra, puedes moverlo a mano en `%APPDATA%\MusicRG\settings.json` con `"widget_offset"`: es la distancia en píxeles (a escala 100 %) desde el borde izquierdo de la barra. Después reinicia RG Tools.
+Si choca con algo de tu barra, puedes moverlo a mano en `%APPDATA%\RG Tools\settings.json` con `"widget_offset"`: es la distancia en píxeles (a escala 100 %) desde el borde izquierdo de la barra. Después reinicia RG Tools.
 
 ```json
 {
@@ -122,17 +122,17 @@ Funciona aunque RG Tools esté en la bandeja, mientras la app esté abierta.
 
 ### Activar y desactivar
 
-Clic derecho en el icono de la bandeja → submenú **Widget** (**Taskbar widget**, **Show other apps in widget**, **Flat audio bars**, el estilo: **Style: Classic / Dynamic / Pro**) y, debajo, **Caps Lock toast**. Se guarda en `settings.json` y se recuerda al volver a abrir.
+Clic izquierdo en el icono de la bandeja → **Widget** (**Taskbar widget**, **Widget style**, **Show other apps**, **Flat audio bars**); **Caps Lock toast** está en **System**. Se guarda en `settings.json` y se recuerda al volver a abrir.
 
 ### Menú de la bandeja
 
-Arriba muestra lo que suena (lo mismo que el widget, recortado para que el menú no se ensanche). Luego vienen los controles, **Pinned**, el submenú **Widget**, las opciones con casilla, **Volume mixer…** (el mezclador de volumen por app, ver abajo), **Music** (abre el reproductor con el servicio elegido) y, al final, actualizar y salir. **Keep PC awake** impide que el PC se suspenda y que se apague la pantalla mientras esté marcada.
+Arriba muestra lo que suena (lo mismo que el widget, recortado para que el menú no se ensanche). Luego vienen los controles, **Pinned**, **Music** (abre el reproductor con el servicio elegido) y, al final, actualizar (con la versión instalada), el registro de errores y salir. Las opciones están en los ajustes. Ahí, **Keep PC awake** impide que el PC se suspenda y que se apague la pantalla mientras esté marcada.
 
-**Always on top** deja la ventana por encima de las demás; es lo mismo que la chincheta junto a minimizar. Si la maximizas se suspende, y vuelve al restaurarla. Ojo: con la opción activa también tapa juegos en «ventana sin bordes».
+La chincheta junto a minimizar deja la ventana del reproductor por encima de las demás. Si la maximizas se suspende, y vuelve al restaurarla. Ojo: con la opción activa también tapa juegos en «ventana sin bordes».
 
 **Taskbar background** cambia el fondo de la barra de tareas de Windows 11, como TranslucentTB. Tiene tres opciones: **Windows** (la de siempre), **Clear** (sin fondo: se ve el escritorio o la ventana de detrás tal cual) y **Blur** (vidrio esmerilado: lo de detrás desenfocado y sin el tinte gris, con la línea fina de arriba). Desde Windows 11 22H2 ese fondo lo pinta Explorer con XAML y ni el registro (`TaskbarAcrylicOpacity`) ni las APIs de ventana llegan a él. Por eso RG Tools carga en Explorer una DLL pequeña (unos 150 KB, `tap/`) con la interfaz de diagnóstico XAML de Windows, la misma que usa Visual Studio. En Clear pone a 0 la opacidad del rectángulo de fondo; en Blur quita el tinte al pincel acrílico que ya usa Windows, así que el desenfoque lo hace el propio sistema. No tiene hilos ni temporizadores y no gasta CPU. Si Explorer se reinicia, RG Tools la vuelve a cargar sola. Al volver a **Windows** o salir de RG Tools, la barra queda como siempre; la DLL se queda cargada sin hacer nada hasta que Explorer se reinicia. Está en **Settings → System → Taskbar background** y al final del submenú **Widget** de la bandeja. Algunos antivirus avisan al cargar código en Explorer.
 
-**Screen care** cuida pantallas OLED/LED: si pasas 10 minutos sin tocar ratón ni teclado, apaga la pantalla (como el botón del monitor). La música sigue sonando y se enciende otra vez al mover el ratón o pulsar una tecla. No la apaga si hay algo a pantalla completa (vídeo, juego, presentación). Funciona también con **Keep PC awake** marcado: así el PC no se suspende pero la pantalla descansa. Se activa y se eligen los minutos (5, 10, 15, 30 o 60) en **Settings → System → Screen care**; se aplica al momento. También se puede poner otro valor a mano en `%APPDATA%\MusicRG\settings.json` con `"screen_off_minutes"` (de 1 a 240).
+**Screen care** cuida pantallas OLED/LED: si pasas 10 minutos sin tocar ratón ni teclado, apaga la pantalla (como el botón del monitor). La música sigue sonando y se enciende otra vez al mover el ratón o pulsar una tecla. No la apaga si hay algo a pantalla completa (vídeo, juego, presentación). Funciona también con **Keep PC awake** marcado: así el PC no se suspende pero la pantalla descansa. Se activa y se eligen los minutos (5, 10, 15, 30 o 60) en **Settings → System → Screen care**; se aplica al momento. También se puede poner otro valor a mano en `%APPDATA%\RG Tools\settings.json` con `"screen_off_minutes"` (de 1 a 240).
 
 ### Ventana de ajustes
 
@@ -146,7 +146,7 @@ En **Performance** hay un dial con la resolución del temporizador de Windows qu
 
 En **Music** se elige qué abre el reproductor (pulsando el título **Music service** se abre): **Apple** (Apple Music, por defecto), **Spotify**, **YT Music**, **Custom** (cualquier dirección `https://`, que se escribe en el campo que aparece y se aplica con Enter) u **Off**. Con Off no hay reproductor ni ningún proceso de navegador; quedan el widget, el aviso de Bloq Mayús y la bandeja, y **Music** abre los ajustes. Al cambiar de servicio, el reproductor se recarga.
 
-La barra flotante de abajo del reproductor de Apple Music también se tiñe con la canción: su fondo toma el color de fondo de la carátula (oscurecido para que el texto blanco se lea siempre) con un brillo del tono más vivo a la izquierda y en el borde, y ese tono pasa a ser el acento de la barra. Usa los colores que Apple ya da para cada carátula, así que no lee la imagen. Al cambiar de canción se funde en 0,7 s; sin carátula, la barra de siempre.
+La barra flotante de abajo del reproductor de Apple Music también se tiñe con la canción: su fondo toma el color de fondo de la carátula (oscurecido para que el texto blanco se lea siempre) con un brillo del color de acento a la izquierda y en el borde. Usa los colores que Apple ya da para cada carátula, así que no lee la imagen. Al cambiar de canción se funde en 0,7 s; sin carátula, la barra de siempre.
 
 El tema, `shell.js` (barra propia, Pinned, controles de la bandeja) y el aviso de lo que suena desde la página son solo para Apple Music. Las demás webs se abren tal cual, con la barra de título de Windows y sin ningún script de RG Tools. Su canción se lee de los controles multimedia de Windows, así que el widget y la cabecera del menú la siguen mostrando.
 
@@ -154,7 +154,7 @@ Los iconos son SVG propios de 16 px en `src-tauri/icons/menu/`. Al compilar, `bu
 
 ### Mezclador de volumen
 
-Clic en el widget de la barra de tareas, o clic derecho en la bandeja → **Volume mixer…**. Es un mezclador por app al estilo de EarTrumpet. Desde el widget sale justo encima de él, alineado con su borde izquierdo; desde la bandeja, junto al reloj (como el control de volumen de Windows). Tiene tres partes:
+Clic en el widget de la barra de tareas. Es un mezclador por app al estilo de EarTrumpet. Sale justo encima de él, alineado con su borde izquierdo. Tiene tres partes:
 
 - **Lo que suena**, arriba: carátula, app, título y artista, la barra de posición con el tiempo que lleva y el total (un clic en ella salta a ese punto) y los controles: aleatorio, anterior, play/pausa, siguiente y repetir (todo, una, nada). Sale de los controles multimedia de Windows, así que vale para RG Tools y para cualquier otra app (Spotify, un vídeo en el navegador…). Los controles que esa app no admite salen apagados.
 - **El volumen de cada app**: arriba el general del dispositivo, con su nombre, y debajo todas las apps que tienen audio abierto en la salida por defecto. Cada fila lleva el icono y el nombre de la app, si está sonando (**Playing**) o no (**Idle**), un deslizador de volumen con el medidor en vivo dentro (la parte encendida es lo que suena ahora), el porcentaje y un botón de silencio. RG Tools va siempre la primera y los sonidos del sistema los últimos.
@@ -205,7 +205,7 @@ En **Settings → Search** se eligen los discos y cuánto tiempo sigue listo tra
 
 ### IA local
 
-Es opcional y no viene con la app: necesita `llama-server` (llama.cpp) y modelos `.gguf` que instalas tú. Las rutas se ponen en `%APPDATA%\MusicRG\ai.json`; las que trae de fábrica apuntan a `S:\MusicRG-AI`, así que en otro PC hay que cambiarlas y reiniciar RG Tools. Sin los modelos, el buscador funciona igual, solo por nombre. Se apaga en **Settings → Search → Local AI search**.
+Es opcional y no viene con la app: necesita `llama-server` (llama.cpp) y modelos `.gguf` que instalas tú. Las rutas se ponen en `%APPDATA%\RG Tools\ai.json`; las que trae de fábrica apuntan a `S:\MusicRG-AI`, así que en otro PC hay que cambiarlas y reiniciar RG Tools. Sin los modelos, el buscador funciona igual, solo por nombre. Se apaga en **Settings → Search → Local AI search**.
 
 ## Actualizaciones
 
@@ -221,11 +221,11 @@ La primera versión con actualizador hay que instalarla a mano. A partir de ahí
 
 ## Personalizar el diseño
 
-El color de acento de toda la app (mezclador, widget, ajustes, buscador y reproductor) se elige en **Settings… → Widget → Accent color**: rojo (por defecto), naranja, amarillo, verde, azul, morado, rosa, el de Windows o el de la canción (**Song**, la nota musical: toma el color de la carátula de lo que suena y cambia con cada canción; si la carátula es gris, rojo). Se guarda en `settings.json` (`"accent"`). Los estilos Dynamic y Pro siguen usando los colores de la carátula.
+El color de acento de toda la app (mezclador, widget, ajustes, buscador y reproductor) se elige en **Settings… → Widget → Accent color**: rojo (por defecto), naranja, amarillo, blanco, índigo, morado, rosa, el de Windows o el de la canción (**Song**, la nota musical: toma el color de la carátula de lo que suena y cambia con cada canción; si la carátula es gris, rojo). Se guarda en `settings.json` (`"accent"`). Todas las barras (música, volumen y widget) llevan siempre ese mismo color; solo con **Song** las olas de Dynamic añaden los demás tonos de la carátula. Con **Song colors on music bars** (`"song_bars"`), el mezclador, el widget y la barra del reproductor llevan el color de la canción, y el acento elegido queda para el resto de la app. **System → Glow** (`"glow"`, encendido por defecto) quita o pone el halo de luz de lo que va en el color de acento.
 
 Para cambiar más cosas del reproductor, sin recompilar nada:
 
-1. Crea el archivo `%APPDATA%\MusicRG\theme.css`. Puedes pegar esa ruta en el Explorador; la carpeta `MusicRG` la creas tú.
+1. Crea el archivo `%APPDATA%\RG Tools\theme.css`. Puedes pegar esa ruta en el Explorador; la carpeta `RG Tools` ya existe si has abierto la app alguna vez.
 2. Escribe tu CSS dentro.
 3. Reinicia RG Tools (bandeja → **Salir** y vuelve a abrirla).
 
@@ -303,7 +303,7 @@ Lo que **no** se desactiva a propósito: las actualizaciones de componentes de C
 
 Paso a paso:
 
-1. **Arranque.** `main.rs` lee el tema incluido en el binario (`include_str!`) y, si existe, `%APPDATA%\MusicRG\theme.css`. Junta los dos y mete el resultado dentro de `shell.js`, en el lugar de `__RG_CSS__`.
+1. **Arranque.** `main.rs` lee el tema incluido en el binario (`include_str!`) y, si existe, `%APPDATA%\RG Tools\theme.css`. Junta los dos y mete el resultado dentro de `shell.js`, en el lugar de `__RG_CSS__`.
 2. **Ventana.** Crea una ventana WebView2 que apunta a `https://music.apple.com/`, con tema oscuro, fondo `BG` (para que no haya destello blanco al cargar), los flags de Chromium y `shell.js` como *initialization script*, que se ejecuta antes que la página en cada navegación.
 3. **Barra de título.** En Windows 11 llama a `DwmSetWindowAttribute(DWMWA_CAPTION_COLOR)` para pintar la barra nativa del mismo color que el fondo. En Windows 10 la llamada falla sin hacer ruido y la barra se queda oscura.
 4. **Tema.** `shell.js` aplica el CSS con `new CSSStyleSheet()` + `document.adoptedStyleSheets`. Así no lo bloquea la Content Security Policy de Apple y no añade nodos al DOM.
@@ -343,7 +343,7 @@ RGTools/
       ├─ tray.rs             # Menú de la bandeja y su cabecera
       ├─ menu_icons.rs       # Iconos del menú (rasterizados por build.rs)
       ├─ awake.rs            # Keep PC awake (petición de energía de Windows)
-      ├─ on_top.rs           # Always on top (chincheta y casilla de la bandeja)
+      ├─ on_top.rs           # Always on top (chincheta de la ventana)
       ├─ screen.rs           # Screen care (apaga la pantalla tras N min sin actividad)
       ├─ taskbar.rs          # Taskbar background: Clear / Blur (carga tap/ en Explorer)
       ├─ timer.rs            # Timer resolution 0,5 ms y modo global (registro)
@@ -357,7 +357,7 @@ RGTools/
       ├─ audio.rs            # Captura de audio (RG Tools u otras apps) + FFT → niveles
       ├─ media.rs            # Lo que suena en otras apps (controles multimedia de Windows)
       ├─ art.rs              # Descarga y decodificación de la carátula
-      ├─ settings.rs         # %APPDATA%\MusicRG\settings.json
+      ├─ settings.rs         # %APPDATA%\RG Tools\settings.json
       └─ updater.rs          # Comprobar e instalar actualizaciones
 ```
 
@@ -499,14 +499,14 @@ powershell -File scripts/publish.ps1
 | Ruta | Contenido |
 | --- | --- |
 | `%LOCALAPPDATA%\com.xraul.musicrg\` | Perfil de WebView2: cookies, sesión de Apple ID, caché. |
-| `%APPDATA%\MusicRG\settings.json.bak`, `.bad` | Copia de los últimos ajustes buenos y, si el archivo se dañó, el dañado. |
-| `%APPDATA%\MusicRG\ai.json` | Rutas y opciones de la IA local. |
+| `%APPDATA%\RG Tools\settings.json.bak`, `.bad` | Copia de los últimos ajustes buenos y, si el archivo se dañó, el dañado. |
+| `%APPDATA%\RG Tools\ai.json` | Rutas y opciones de la IA local. |
 | `%LOCALAPPDATA%\MusicRG\search.idx` | Nombres de los archivos y carpetas de tus discos, para el buscador. |
 | `%LOCALAPPDATA%\MusicRG\vectors.idx` | Índice de la IA local: rutas y vectores, no el texto (solo si está instalada). |
 | `%LOCALAPPDATA%\MusicRG\logs\` | Registro de errores. Sin canciones, búsquedas ni nombres de archivos. |
-| `%APPDATA%\MusicRG\theme.css` | Tu tema personalizado (solo si lo creas). |
+| `%APPDATA%\RG Tools\theme.css` | Tu tema personalizado (solo si lo creas). |
 | `%LOCALAPPDATA%\MusicRG\musicrg_tap.dll` | La DLL de Taskbar background, que Explorer carga (solo si eliges Clear o Blur). La instala el instalador junto a `musicrg.exe`. |
-| `%APPDATA%\MusicRG\settings.json` | Opciones de la bandeja (widget, aviso de Bloq Mayús, Keep PC awake, Screen care, Always on top...), la última lista de Pinned, los minutos que el buscador sigue listo (`search_awake_minutes`, de 1 a 240, o `"always"`), y `widget_offset` y `screen_off_minutes` si los pones. |
+| `%APPDATA%\RG Tools\settings.json` | Opciones de la bandeja (widget, aviso de Bloq Mayús, Keep PC awake, Screen care, Always on top...), la última lista de Pinned, los minutos que el buscador sigue listo (`search_awake_minutes`, de 1 a 240, o `"always"`), y `widget_offset` y `screen_off_minutes` si los pones. |
 
 Para **cerrar sesión del todo** o empezar de cero: sal de RG Tools desde la bandeja y borra `%LOCALAPPDATA%\com.xraul.musicrg\`. Desinstalar la app no borra estas carpetas.
 
@@ -525,16 +525,16 @@ Apple Music necesita Widevine (DRM), que WebView2 descarga como componente la pr
 Funcionan cuando la página ya ha cargado MusicKit, es decir, después de iniciar sesión y de que Apple Music termine de cargar. Antes de eso no hacen nada.
 
 **Mi `theme.css` no se aplica.**
-Comprueba que la ruta es exactamente `%APPDATA%\MusicRG\theme.css` y que has **salido** de la app desde la bandeja (cerrar la ventana solo la esconde). Si una regla no tiene efecto, añádele `!important`, porque muchos estilos de Apple Music son muy específicos.
+Comprueba que la ruta es exactamente `%APPDATA%\RG Tools\theme.css` y que has **salido** de la app desde la bandeja (cerrar la ventana solo la esconde). Si una regla no tiene efecto, añádele `!important`, porque muchos estilos de Apple Music son muy específicos.
 
 **La barra de título no tiene el color del fondo.**
 Eso solo funciona en Windows 11. En Windows 10 se queda la barra oscura del sistema.
 
 **El widget no aparece.**
-Comprueba que **Widget en la barra de tareas** está marcado en el menú de la bandeja y que la música suena de verdad (no solo cargada). Tampoco sale con la barra vertical, con la barra auto-ocultada mientras está escondida o con algo a pantalla completa.
+Comprueba que **Widget en la barra de tareas** está activado en los ajustes y que la música suena de verdad (no solo cargada). Tampoco sale con la barra vertical, con la barra auto-ocultada mientras está escondida o con algo a pantalla completa.
 
 **El widget tapa el botón del tiempo u otra cosa de la barra.**
-Ajusta `"widget_offset"` en `%APPDATA%\MusicRG\settings.json` (ver [Widget](#widget-de-la-barra-de-tareas-y-aviso-de-bloq-mayús)) y reinicia RG Tools.
+Ajusta `"widget_offset"` en `%APPDATA%\RG Tools\settings.json` (ver [Widget](#widget-de-la-barra-de-tareas-y-aviso-de-bloq-mayús)) y reinicia RG Tools.
 
 **Las barras no se mueven.**
 En Windows 11 escuchan solo a RG Tools: si la canción está en silencio o el volumen de RG Tools en el mezclador de Windows está a cero, se quedan quietas.

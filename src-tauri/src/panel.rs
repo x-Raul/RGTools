@@ -58,6 +58,10 @@ pub enum Key {
     /// Halo de luz en lo encendido.
     Glow,
     Caps,
+    /// Espacio libre del disco de Windows en la barra de tareas.
+    DiskFree,
+    /// Lo llenos que están los demás discos, en un círculo.
+    OtherDisks,
     KeepAwake,
     Autostart,
     /// Descargar el reproductor cuando no se usa.
@@ -417,6 +421,9 @@ enum Item {
     UrlField,
     /// Discos del buscador: un segmento por disco fijo, varios a la vez.
     Drives(&'static str, &'static [Sh]),
+    /// Pastillas de la barra de tareas: un segmento por cada una de `PILLS`,
+    /// varias a la vez.
+    Pills(&'static str, &'static [Sh]),
     /// Dónde se guardan los ajustes y la versión.
     Footer,
 }
@@ -435,8 +442,6 @@ enum Pick {
     Screen,
     /// Fondo de la barra de tareas de Windows.
     Taskbar,
-    /// Medidores de CPU y RAM en la barra de tareas.
-    Meters,
     /// Estilo del widget (clásico, dinámico, Pro).
     Style,
     /// Color de acento: muestras de color en vez de rótulos.
@@ -445,13 +450,15 @@ enum Pick {
     FreeIdle,
 }
 
-const PICKS: [Pick; 9] = [
+/// Las pastillas, en el orden en que se eligen.
+const PILLS: [&str; 4] = ["CPU", "RAM", "Windows disk", "Other disks"];
+
+const PICKS: [Pick; 8] = [
     Pick::Timer,
     Pick::Awake,
     Pick::Player,
     Pick::Screen,
     Pick::Taskbar,
-    Pick::Meters,
     Pick::Style,
     Pick::Accent,
     Pick::FreeIdle,
@@ -464,8 +471,6 @@ impl Pick {
             Self::Player => &["Apple", "Spotify", "YT Music", "Custom", "Off"],
             Self::Screen => &["Off", "5 min", "10 min", "15 min", "30 min", "60 min"],
             Self::Taskbar => &["Windows", "Clear", "Blur"],
-            // En el orden de `Meters::ALL`.
-            Self::Meters => &["Off", "CPU", "RAM", "Both"],
             Self::Style => &["Classic", "Dynamic", "Pro"],
             // Los de `SEARCH_MINUTES`.
             Self::Awake => &["Always", "5 min", "10 min", "15 min", "30 min", "60 min"],
@@ -482,7 +487,6 @@ const ITEMS: &[Item] = &[
     Item::Gauge,
     Item::Choice(Pick::Timer, "Timer resolution 0.5 ms", IC_TIMER),
     Item::Toggle(Key::Global, "Apply to games", IC_GAMES),
-    Item::Choice(Pick::Meters, "CPU and RAM on the taskbar", IC_MEMORY),
     Item::Page(Tab::Music),
     Item::Choice(Pick::Player, "Music service", IC_MUSIC),
     Item::UrlField,
@@ -504,6 +508,7 @@ const ITEMS: &[Item] = &[
     Item::Toggle(Key::Caps, "Caps Lock toast", IC_CAPS),
     Item::Toggle(Key::Glow, "Glow", IC_ACCENT),
     Item::Choice(Pick::Taskbar, "Taskbar background", IC_CLEAR_TASKBAR),
+    Item::Pills("Meters on the taskbar", IC_MEMORY),
     Item::Toggle(Key::KeepAwake, "Keep PC awake", IC_AWAKE),
     Item::Choice(Pick::Screen, "Screen care", IC_SCREEN),
     Item::Footer,
@@ -548,7 +553,7 @@ fn layout(view: View) -> (Vec<(f32, f32)>, f32) {
             Item::Page(_) => PAGE_GAP,
             Item::Toggle(..) => ROW,
             Item::Gauge => GAUGE,
-            Item::Choice(..) | Item::Drives(..) => CHOICE,
+            Item::Choice(..) | Item::Drives(..) | Item::Pills(..) => CHOICE,
             Item::UrlField => FIELD,
             Item::Footer => FOOTER,
         };
@@ -586,12 +591,15 @@ fn tab_at(x: f32) -> Option<Tab> {
 
 /// ¿Se puede pulsar (pestañas, interruptor o selector)?
 fn interactive(idx: usize) -> bool {
-    matches!(ITEMS[idx], Item::Tabs | Item::Toggle(..) | Item::Choice(..) | Item::Drives(..))
+    matches!(ITEMS[idx], Item::Tabs | Item::Toggle(..) | Item::Choice(..) | Item::Drives(..) | Item::Pills(..))
 }
 
 /// ¿Va dentro de la placa de su página?
 fn in_plate(it: &Item) -> bool {
-    matches!(it, Item::Toggle(..) | Item::Gauge | Item::Choice(..) | Item::UrlField | Item::Drives(..))
+    matches!(
+        it,
+        Item::Toggle(..) | Item::Gauge | Item::Choice(..) | Item::UrlField | Item::Drives(..) | Item::Pills(..)
+    )
 }
 
 /// Caja del selector de una fila que empieza en `t`: (izq, arriba, der, abajo).
@@ -626,6 +634,8 @@ fn subtitle(key: Key, ui: &Ui) -> String {
         Key::Glow => "Soft light around the accent color".into(),
         Key::SongBars if ui.vals.prefs.accent == Accent::Song => "The accent already follows the song".into(),
         Key::SongBars => "Mixer, widget and player; the rest, your accent".into(),
+        Key::DiskFree => "Free space on the Windows disk; click it to open it".into(),
+        Key::OtherDisks => "A ring per disk, fuller as it fills; opens This PC".into(),
         Key::Caps => "Shows when Caps Lock turns on or off".into(),
         // Screen care sigue apagando la pantalla aunque esto esté activo.
         Key::KeepAwake if ui.vals.prefs.screen_care => "No sleep; Screen care still turns the screen off".into(),
@@ -734,6 +744,8 @@ struct Ui {
     drives: Vec<char>,
     /// Disco con el foco de teclado en esa fila (flechas y espacio).
     drive_cur: usize,
+    /// Lo mismo en la fila de las pastillas.
+    pill_cur: usize,
 }
 
 /// # Safety
@@ -959,6 +971,7 @@ impl Ui {
             url_error: false,
             drives: crate::search::drive_letters(),
             drive_cur: 0,
+            pill_cur: 0,
         };
         // Arranca ya en su sitio: sin animación al abrir.
         for (i, k) in toggle_keys().enumerate() {
@@ -1113,6 +1126,8 @@ impl Ui {
             Key::SongBars => p.song_bars,
             Key::Glow => p.glow,
             Key::Caps => p.caps,
+            Key::DiskFree => p.disk_free,
+            Key::OtherDisks => p.other_disks,
             Key::KeepAwake => p.keep_awake,
             Key::Autostart => self.vals.autostart,
             Key::QuickLook => p.quicklook_explorer,
@@ -1130,6 +1145,8 @@ impl Ui {
             Key::SongBars => p.song_bars = on,
             Key::Glow => p.glow = on,
             Key::Caps => p.caps = on,
+            Key::DiskFree => p.disk_free = on,
+            Key::OtherDisks => p.other_disks = on,
             Key::KeepAwake => p.keep_awake = on,
             Key::Autostart => self.vals.autostart = on,
             Key::QuickLook => p.quicklook_explorer = on,
@@ -1190,6 +1207,16 @@ impl Ui {
                 };
                 return self.toggle_drive(i);
             }
+            Item::Pills(..) => {
+                let i = match x {
+                    Some(x) => match seg_at(x, PILLS.len()) {
+                        Some(i) => i,
+                        None => return,
+                    },
+                    None => self.pill_cur,
+                };
+                return self.toggle_pill(i);
+            }
             Item::Choice(pick, ..) => {
                 let n = pick.labels().len();
                 let i = match x {
@@ -1238,6 +1265,32 @@ impl Ui {
         self.animate();
     }
 
+    /// Cuáles de `PILLS` se enseñan.
+    fn pills_on(&self) -> [bool; PILLS.len()] {
+        let p = self.vals.prefs;
+        [p.meters.cpu(), p.meters.ram(), p.disk_free, p.other_disks]
+    }
+
+    /// Pone o quita la pastilla `i`.
+    unsafe fn toggle_pill(&mut self, i: usize) {
+        self.pill_cur = i;
+        let m = self.vals.prefs.meters;
+        let key = match i {
+            0 | 1 => {
+                let meters = if i == 0 { Meters::of(!m.cpu(), m.ram()) } else { Meters::of(m.cpu(), !m.ram()) };
+                self.vals.prefs.meters = meters;
+                (self.hooks.write)(Change::Meters(meters));
+                return self.animate();
+            }
+            2 => Key::DiskFree,
+            _ => Key::OtherDisks,
+        };
+        let on = !self.value(key);
+        self.set_value(key, on);
+        (self.hooks.write)(Change::Toggle(key, on));
+        self.animate();
+    }
+
     /// Opción marcada en un selector.
     fn choice(&self, pick: Pick) -> usize {
         match pick {
@@ -1249,7 +1302,6 @@ impl Ui {
             // Minutos puestos a mano en el JSON: se marca el más cercano.
             Pick::Screen => settings::nearest_screen_minutes(self.vals.screen_minutes) + 1,
             Pick::Taskbar => TaskbarStyle::ALL.iter().position(|t| *t == self.vals.prefs.taskbar).unwrap_or(0),
-            Pick::Meters => Meters::ALL.iter().position(|m| *m == self.vals.prefs.meters).unwrap_or(0),
             Pick::Awake => settings::nearest_search_minutes(self.vals.search_minutes),
             Pick::FreeIdle => settings::nearest_free_option(self.vals.free_minutes),
             Pick::Style => WidgetStyle::ALL.iter().position(|w| *w == self.vals.prefs.style).unwrap_or(0),
@@ -1300,11 +1352,6 @@ impl Ui {
                 let style = TaskbarStyle::ALL[i];
                 self.vals.prefs.taskbar = style;
                 (self.hooks.write)(Change::Taskbar(style));
-            }
-            Pick::Meters => {
-                let meters = Meters::ALL[i];
-                self.vals.prefs.meters = meters;
-                (self.hooks.write)(Change::Meters(meters));
             }
             Pick::Style => {
                 let style = WidgetStyle::ALL[i];
@@ -1479,7 +1526,7 @@ impl Ui {
     fn choice_lit(&self, pick: Pick) -> f32 {
         let cur = self.choice(pick);
         let on = match pick {
-            Pick::Timer | Pick::Screen | Pick::Taskbar | Pick::Meters | Pick::Style | Pick::FreeIdle => cur != 0,
+            Pick::Timer | Pick::Screen | Pick::Taskbar | Pick::Style | Pick::FreeIdle => cur != 0,
             Pick::Player => cur != Player::ALL.len() - 1,
             // No tiene "Off": siempre hay un acento.
             Pick::Accent | Pick::Awake => true,
@@ -1665,7 +1712,7 @@ impl Ui {
                 let (x, y) = self.dip(lp);
                 let hover = self.hit(x, y);
                 let on_choice =
-                    hover.is_some_and(|i| matches!(ITEMS[i], Item::Tabs | Item::Choice(..) | Item::Drives(..)));
+                    hover.is_some_and(|i| interactive(i) && !matches!(ITEMS[i], Item::Toggle(..)));
                 if hover != self.hover || (on_choice && (x - self.mouse_x).abs() > 0.5) {
                     self.hover = hover;
                     self.animate();
@@ -1740,6 +1787,12 @@ impl Ui {
                         let n = self.drives.len().max(1);
                         self.drive_cur =
                             if v == VK_LEFT.0 { self.drive_cur.saturating_sub(1) } else { (self.drive_cur + 1).min(n - 1) };
+                        self.animate();
+                    }
+                    v if (v == VK_LEFT.0 || v == VK_RIGHT.0) && matches!(ITEMS[self.focus], Item::Pills(..)) => {
+                        self.keyboard = true;
+                        let cur = self.pill_cur;
+                        self.pill_cur = if v == VK_LEFT.0 { cur.saturating_sub(1) } else { (cur + 1).min(PILLS.len() - 1) };
                         self.animate();
                     }
                     v if v == VK_LEFT.0 || v == VK_RIGHT.0 => {
@@ -2181,6 +2234,10 @@ impl Ui {
                     self.divider(idx, t);
                     self.paint_drives(idx, title, icon, t, b);
                 }
+                Item::Pills(title, icon) => {
+                    self.divider(idx, t);
+                    self.paint_pills(idx, title, icon, t, b);
+                }
                 Item::UrlField => self.paint_field(t),
                 Item::Gauge => self.paint_gauge(t, b),
             }
@@ -2305,17 +2362,27 @@ impl Ui {
         }
     }
 
-    /// Discos del buscador: un segmento por disco; cada uno encendido lleva
-    /// su carro (varios a la vez, no uno solo como en los selectores).
+    /// Pastillas de la barra de tareas. La explicación es la de la que tiene
+    /// el ratón encima.
+    unsafe fn paint_pills(&self, idx: usize, title: &str, icon: &[Sh], t: f32, b: f32) {
+        let on = self.pills_on();
+        let hovered = self.hover == Some(idx);
+        let note = match seg_at(self.mouse_x, PILLS.len()).filter(|_| hovered) {
+            Some(0 | 1) => "Next to the clock; click it for Task Manager".into(),
+            Some(2) => subtitle(Key::DiskFree, self),
+            Some(_) => subtitle(Key::OtherDisks, self),
+            None if on.contains(&true) => "Next to the clock; pick as many as you like".into(),
+            None => "Nothing is measured".into(),
+        };
+        let lit = on.contains(&true);
+        self.paint_multi(idx, (title, icon, &note, lit), (t, b), &PILLS.map(str::to_owned), &on, self.pill_cur);
+    }
+
+    /// Discos del buscador: un segmento por disco.
     unsafe fn paint_drives(&self, idx: usize, title: &str, icon: &[Sh], t: f32, b: f32) {
-        let hovered = self.row_state(idx, t, b, 4.0);
         let n = self.drives.len();
         let on: Vec<bool> = (0..n).map(|i| self.drive_on(i)).collect();
         let off: Vec<String> = (0..n).filter(|&i| !on[i]).map(|i| format!("{}:", self.drives[i])).collect();
-        let lit = !off.is_empty();
-        self.icon(icon, ICON_X, (t + ROW / 2.0 - ICON / 2.0).round(), if lit { HI } else { MID });
-        let tw = RIGHT_X - TEXT_X;
-        self.text(title, &self.fmts.title, TEXT_X, t + 6.0, tw, HI);
         let note = if n == 0 {
             "No fixed drives found".to_owned()
         } else if off.is_empty() {
@@ -2323,7 +2390,28 @@ impl Ui {
         } else {
             format!("Leaving out {} (click to add it back)", off.join(", "))
         };
-        self.text(&note, &self.fmts.sub, TEXT_X, t + 25.0, tw, LO);
+        let names: Vec<String> = self.drives.iter().map(|d| format!("{d}:")).collect();
+        self.paint_multi(idx, (title, icon, &note, !off.is_empty()), (t, b), &names, &on, self.drive_cur);
+    }
+
+    /// Fila con un segmento por cada uno de `names`; los encendidos llevan su
+    /// carro (varios a la vez, no uno solo como en los selectores). `cur` es
+    /// el que tiene el foco de teclado.
+    unsafe fn paint_multi(
+        &self,
+        idx: usize,
+        (title, icon, note, lit): (&str, &[Sh], &str, bool),
+        (t, b): (f32, f32),
+        names: &[String],
+        on: &[bool],
+        cur: usize,
+    ) {
+        let hovered = self.row_state(idx, t, b, 4.0);
+        let n = names.len();
+        self.icon(icon, ICON_X, (t + ROW / 2.0 - ICON / 2.0).round(), if lit { HI } else { MID });
+        let tw = RIGHT_X - TEXT_X;
+        self.text(title, &self.fmts.title, TEXT_X, t + 6.0, tw, HI);
+        self.text(note, &self.fmts.sub, TEXT_X, t + 25.0, tw, LO);
         let (l, st, r, sb) = seg_box(t);
         self.slot(l, st, r, sb, mix(BEZEL, MID, if hovered { 0.35 } else { 0.0 }));
         if n == 0 {
@@ -2338,7 +2426,7 @@ impl Ui {
         let over = if hovered { seg_at(self.mouse_x, n) } else { None };
         let pressed = hovered && self.pressed == Some(idx);
         let focused = self.keyboard && self.focus == idx && self.is_active();
-        for (i, letter) in self.drives.iter().enumerate() {
+        for (i, name) in names.iter().enumerate() {
             let (cl, cr) = (l + sw * i as f32 + 2.0, l + sw * (i as f32 + 1.0) - 2.0);
             if on[i] {
                 let down = if pressed && over == Some(i) { 0.5 } else { 0.0 };
@@ -2346,7 +2434,7 @@ impl Ui {
                 let ly = (sb - 5.0).round() + 0.5;
                 self.lit_line(pt(cl + 8.0, ly), pt(cr - 8.0, ly), BEZEL, 1.0);
             }
-            if focused && i == self.drive_cur {
+            if focused && i == cur {
                 let fr = rrect(cl - 1.0, st + 1.0, cr + 1.0, sb - 1.0, 4.0);
                 self.rt.DrawRoundedRectangle(&raw const fr, self.color(rgb(HI)), 1.5, None);
             }
@@ -2357,7 +2445,7 @@ impl Ui {
             } else {
                 mix(LO, FAINT, 0.4)
             };
-            let wide: Vec<u16> = format!("{letter}:").encode_utf16().collect();
+            let wide: Vec<u16> = name.encode_utf16().collect();
             self.rt.DrawText(
                 &wide,
                 &self.fmts.seg,
@@ -2407,8 +2495,6 @@ impl Ui {
             (Pick::Taskbar, 0) => "As Windows paints it".into(),
             (Pick::Taskbar, 1) => "No background behind the icons; no CPU used".into(),
             (Pick::Taskbar, _) => "Frosted glass: what's behind, blurred; no CPU used".into(),
-            (Pick::Meters, 0) => "Nothing is measured".into(),
-            (Pick::Meters, _) => "Next to the clock; click them for Task Manager".into(),
             (Pick::Awake, 0) => "Always in memory, ready from the moment RG starts".into(),
             (Pick::Awake, _) => format!("Stays in memory {} min after you close it", self.vals.search_minutes),
             (Pick::FreeIdle, 0) => "The player stays in memory when you close it".into(),
@@ -2993,7 +3079,7 @@ mod tests {
                     assert_eq!(visible(i, view), mine && (custom || !field), "elemento {i}");
                     assert_eq!(b - t > 0.5, visible(i, view), "elemento {i}");
                 }
-                assert!(h < 490.0, "{tab:?}: alto {h}");
+                assert!(h < 564.0, "{tab:?}: alto {h}");
             }
         }
         assert!(tab_of(0).is_none() && tab_of(ITEMS.len() - 1).is_none());

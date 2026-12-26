@@ -122,7 +122,6 @@ Las rutas se configuran en `%APPDATA%\RG Tools\ai.json`. Las que trae apuntan a 
 
 - **Timer resolution 0.5 ms** pide a Windows el temporizador más fino mientras RG Tools esté abierta. Gasta algo más de energía.
 - **Apply to games** extiende esa petición a todo el sistema. Desde Windows 10 2004 la resolución va por proceso, y sin esto los juegos no la notan. Escribe `GlobalTimerResolutionRequests` en el registro, pide permiso de administrador y necesita reiniciar Windows.
-- **CPU and RAM on the taskbar** pone junto al reloj el uso de CPU, el de RAM o los dos (**Off** por defecto). Lee cada 2 segundos, se esconde con algo a pantalla completa y, al pulsarlo, abre el Administrador de tareas. Con muchas ventanas abiertas, los iconos centrados de la barra pueden quedar debajo.
 
 ### Music
 
@@ -148,6 +147,10 @@ Las rutas se configuran en `%APPDATA%\RG Tools\ai.json`. Las que trae apuntan a 
 - **Caps Lock toast** muestra un aviso al activar o desactivar Bloq Mayús.
 - **Glow** pone o quita el brillo alrededor del color de acento.
 - **Taskbar background** deja la barra de tareas de Windows 11 transparente (**Clear**) o esmerilada (**Blur**). Para eso carga una DLL pequeña en el Explorador, y algunos antivirus avisan. Al volver a **Windows** o cerrar RG Tools, la barra queda como estaba.
+- **Meters on the taskbar** pone pastillas junto al reloj. Puedes elegir varias y todas vienen apagadas. Se esconden con algo a pantalla completa. Con muchas ventanas abiertas, los iconos centrados de la barra pueden quedar debajo.
+  - **CPU** y **RAM** leen el uso cada 2 segundos. Al pulsarlas se abre el Administrador de tareas.
+  - **Windows disk** enseña los GB libres del disco de Windows, y al pulsarla se abre ese disco.
+  - **Other disks** es un círculo con un anillo por cada uno de los demás discos fijos, por orden de letra de fuera adentro. El anillo se llena con lo ocupado, y cada disco lleva un tono parecido al color de acento. Caben tres; si hay más, salen los más llenos. Al pulsarlo se abre **Este equipo**.
 - **Keep PC awake** impide que el PC se suspenda y que se apague la pantalla.
 - **Screen care** apaga la pantalla si no tocas el ratón ni el teclado durante el tiempo elegido, aunque **Keep PC awake** esté activo. No lo hace con algo a pantalla completa. Para otro tiempo, usa `"screen_off_minutes"` en `settings.json` (de 1 a 240).
 
@@ -252,7 +255,7 @@ src-tauri/
 │  ├─ tray.rs            menú de la bandeja (iconos en menu_icons.rs)
 │  ├─ panel.rs           ventana de ajustes
 │  ├─ settings.rs        settings.json, colores y carpetas de la app
-│  ├─ overlay.rs         widget y aviso de Bloq Mayús (CPU y RAM en overlay/stats.rs)
+│  ├─ overlay.rs         widget y aviso de Bloq Mayús (CPU, RAM y discos en overlay/stats.rs)
 │  ├─ audio.rs           captura de audio y FFT
 │  ├─ bars.rs, waves.rs, swell.rs   dibujo de las barras y las olas
 │  ├─ media.rs, art.rs   lo que suena en Windows y las carátulas

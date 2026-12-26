@@ -200,7 +200,7 @@ fn main() {
             });
             overlay.set_flat(prefs.flat);
             overlay.set_style(prefs.style);
-            overlay.set_meters(prefs.meters);
+            overlay.set_meters(prefs.meters, prefs.disk_free, prefs.other_disks);
             app.manage(overlay);
             awake::set(prefs.keep_awake);
             // Qué apps suenan, para apartar del mezclador las que llevan rato calladas.

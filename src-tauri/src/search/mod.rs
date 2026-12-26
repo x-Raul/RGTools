@@ -15,7 +15,7 @@ mod thumbs;
 mod ui;
 mod voice;
 
-pub use engine::set_skip;
+pub use engine::{fixed_drives, set_skip};
 pub use ui::awake_changed;
 
 /// Letras de los discos fijos (`C`, `D`...), para elegir en los ajustes.

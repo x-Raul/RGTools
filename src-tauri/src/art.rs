@@ -221,6 +221,22 @@ fn shift_hue(c: u32, deg: f32) -> u32 {
     rgb(r, g, b)
 }
 
+/// El pariente número `i` de un color: 0 es él mismo; los demás, tonos vecinos
+/// a un lado y a otro, algo más oscuros. Así también se distinguen los de un
+/// gris o un blanco, que no tienen tono.
+pub fn kin(c: u32, i: usize) -> u32 {
+    let (r, g, b) = split(c);
+    let (h, s, v) = hsv(r, g, b);
+    let (turn, dim) = match i {
+        0 => return c,
+        1 => (24.0, 0.84),
+        _ => (-24.0, 0.7),
+    };
+    let dim = if s < 0.2 { dim - 0.18 } else { dim };
+    let (r, g, b) = from_hsv(h + turn, s, v * dim);
+    rgb(r, g, b)
+}
+
 /// Ajusta un color de la carátula para que se lea sobre la barra de tareas:
 /// sobre fondo oscuro, claro y vivo; sobre fondo claro, más oscuro. Un gris
 /// (o el blanco) no tiene tono: sigue siendo gris.
@@ -236,7 +252,29 @@ pub fn readable(c: u32, light_bg: bool) -> u32 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod palette_tests {
-    use super::{readable, split};
+    use super::{hsv, kin, readable, split};
+
+    /// Los tres se distinguen entre sí y siguen cerca del primero.
+    #[test]
+    fn kin_are_close_but_not_equal() {
+        let far = |a: u32, b: u32| {
+            let ((r, g, b0), (x, y, z)) = (split(a), split(b));
+            (r - x).abs() + (g - y).abs() + (b0 - z).abs()
+        };
+        for c in [0x00fa_2d48, 0x00ff_9500, 0x00ff_d60a, 0x00ff_ffff, 0x005e_5ce6, 0x0030_d158, 0x0000_5fb8] {
+            let k = [kin(c, 0), kin(c, 1), kin(c, 2)];
+            assert_eq!(k[0], c);
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                assert!(far(k[a], k[b]) > 0.25, "{c:06x}: {k:06x?}");
+            }
+            let hue = |c| {
+                let (r, g, b) = split(c);
+                hsv(r, g, b).0
+            };
+            let turn = (hue(k[1]) - hue(c)).rem_euclid(360.0);
+            assert!(turn < 26.0 || turn > 359.0, "{c:06x}: {turn}");
+        }
+    }
 
     fn img(colors: &[(u32, usize)]) -> Vec<u8> {
         let mut v = Vec::new();

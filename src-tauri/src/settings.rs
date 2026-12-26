@@ -76,6 +76,15 @@ impl Meters {
         }
     }
 
+    pub fn of(cpu: bool, ram: bool) -> Self {
+        match (cpu, ram) {
+            (false, false) => Self::Off,
+            (true, false) => Self::Cpu,
+            (false, true) => Self::Ram,
+            (true, true) => Self::Both,
+        }
+    }
+
     pub fn cpu(self) -> bool {
         matches!(self, Self::Cpu | Self::Both)
     }
@@ -347,6 +356,10 @@ pub struct Settings {
     pub taskbar: TaskbarStyle,
     /// CPU y RAM junto al área de notificación.
     pub meters: Meters,
+    /// Espacio libre del disco de Windows, al lado de CPU y RAM.
+    pub disk_free: bool,
+    /// Lo llenos que están los demás discos, en un círculo al lado.
+    pub other_disks: bool,
     pub timer: TimerMode,
     pub player: Player,
     /// Espacio en el Explorador abre Quick Look.
@@ -374,6 +387,8 @@ impl Default for Settings {
             on_top: false,
             taskbar: TaskbarStyle::Off,
             meters: Meters::Off,
+            disk_free: false,
+            other_disks: false,
             timer: TimerMode::Off,
             player: Player::AppleMusic,
             quicklook_explorer: true,
@@ -708,6 +723,8 @@ fn from_json(v: &Value) -> Settings {
         on_top: flag("always_on_top", d.on_top),
         taskbar,
         meters,
+        disk_free: flag("disk_free", d.disk_free),
+        other_disks: flag("other_disks", d.other_disks),
         timer,
         player,
         quicklook_explorer: flag("quicklook_explorer", d.quicklook_explorer),
@@ -745,6 +762,8 @@ pub fn save(dir: &std::path::Path, s: Settings) {
         v["always_on_top"] = json!(s.on_top);
         v["taskbar_style"] = json!(s.taskbar.key());
         v["meters"] = json!(s.meters.key());
+        v["disk_free"] = json!(s.disk_free);
+        v["other_disks"] = json!(s.other_disks);
         v["timer_mode"] = json!(s.timer.key());
         v["player"] = json!(s.player.key());
         v["quicklook_explorer"] = json!(s.quicklook_explorer);
@@ -854,7 +873,7 @@ mod tests {
             "widget": false, "caps_lock_toast": false, "other_apps": false,
             "flat_bars": true, "song_bars": true, "glow": false, "dynamic_style": false, "keep_awake": true, "screen_care": true,
             "always_on_top": true, "taskbar_style": "blur", "timer_mode": "auto",
-            "player": "off", "meters": "both",
+            "player": "off", "meters": "both", "disk_free": true, "other_disks": true,
         });
         let s = from_json(&v);
         assert!(
@@ -862,7 +881,8 @@ mod tests {
         );
         assert_eq!(s.style, WidgetStyle::Classic);
         assert_eq!(s.taskbar, TaskbarStyle::Blur);
-        assert_eq!(s.meters, Meters::Both);
+        assert!(s.meters == Meters::Both && s.disk_free && s.other_disks);
+        assert!(Meters::ALL.into_iter().all(|m| Meters::of(m.cpu(), m.ram()) == m));
         assert_eq!(s.timer, TimerMode::Always);
         assert_eq!(s.player, Player::Off);
     }

@@ -3,7 +3,7 @@
 //!   artista y barras que siguen el audio real). Muestra MusicRG y, si
 //!   MusicRG no está sonando, lo que suene en otra app (ver media.rs).
 //! - Aviso de Bloq Mayús activado / desactivado.
-//! - Medidores de CPU y RAM (ver `stats`).
+//! - Medidores de CPU, RAM y discos (ver `stats`).
 //!
 //! Todo vive en un hilo propio con su bucle de mensajes Win32 y Direct2D por
 //! software sobre ventanas *layered*: sin otro WebView, sin GPU y sin
@@ -82,7 +82,7 @@ enum Cmd {
     Flat(bool),
     Art(String, Vec<u8>, u32),
     Style(WidgetStyle),
-    Meters(Meters),
+    Meters(stats::Shown),
     Accent,
     /// Volumen de Windows tras girar la rueda (0-1), para enseñarlo.
     Volume(f32),
@@ -148,9 +148,10 @@ impl Overlay {
     pub fn set_style(&self, style: WidgetStyle) {
         post(Cmd::Style(style));
     }
-    /// Medidores de CPU y RAM junto al área de notificación.
-    pub fn set_meters(&self, m: Meters) {
-        post(Cmd::Meters(m));
+    /// Medidores de CPU y RAM, espacio libre del disco de Windows y los otros
+    /// discos, junto al área de notificación.
+    pub fn set_meters(&self, meters: Meters, disk: bool, others: bool) {
+        post(Cmd::Meters(stats::Shown { meters, disk, others }));
     }
     /// Mostrar también lo que suena en otras apps cuando MusicRG está parada.
     pub fn set_others(&self, on: bool) {

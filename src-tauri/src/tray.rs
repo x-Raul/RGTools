@@ -245,7 +245,7 @@ fn apply_settings(app: &AppHandle, prefs: Settings) {
     app.state::<Header>().set_others(prefs.others);
     overlay.set_flat(prefs.flat);
     overlay.set_style(prefs.style);
-    overlay.set_meters(prefs.meters);
+    overlay.set_meters(prefs.meters, prefs.disk_free, prefs.other_disks);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.eval(format!("window.__rg&&window.__rg.setDynamic('{}')", prefs.style.key()));
     }
@@ -293,6 +293,8 @@ fn set_key(s: &mut Settings, key: Key, on: bool) {
         Key::SongBars => s.song_bars = on,
         Key::Glow => s.glow = on,
         Key::Caps => s.caps = on,
+        Key::DiskFree => s.disk_free = on,
+        Key::OtherDisks => s.other_disks = on,
         Key::KeepAwake => s.keep_awake = on,
         Key::QuickLook => s.quicklook_explorer = on,
         Key::Ai => s.ai = on,

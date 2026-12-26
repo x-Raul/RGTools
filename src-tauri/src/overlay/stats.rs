@@ -1,5 +1,6 @@
-//! Medidores de CPU y RAM: dos pastillas sobre la barra de tareas, junto al
-//! área de notificación.
+//! Medidores de CPU, RAM, espacio libre del disco de Windows y lo llenos que
+//! están los demás discos: pastillas sobre la barra de tareas, junto al área de
+//! notificación.
 //!
 //! Hechos para no notarse: una lectura cada `EVERY` ms con un temporizador que
 //! Windows puede juntar con otros, sin hilos ni procesos propios, y solo se
@@ -12,6 +13,7 @@
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -19,11 +21,12 @@ use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows_numerics::Vector2;
 
 use super::{fullscreen_busy, raise, reg_dword, rgba, rrect, taskbar, text_width, tray_left, with_state, ADVANCED};
 use super::{Gfx, Surface, Theme};
+use crate::search::fixed_drives;
 use crate::settings::Meters;
 
 const T_SAMPLE: usize = 1;
@@ -38,11 +41,20 @@ const HISTORY: usize = 24;
 /// Desde este % de RAM el anillo avisa en naranja.
 const HIGH: u32 = 80;
 const WARN: u32 = 0x00ff_8a3d;
+/// Y desde este % de disco ocupado.
+const FULL: u32 = 90;
+/// El disco cambia despacio: se mira una de cada tantas lecturas (30 s).
+const DISK_EVERY: u32 = 15;
 
 // Medidas a escala 100 %.
 const PILL_H: f32 = 34.0;
 const CPU_W: f32 = 132.0;
 const RAM_W: f32 = 134.0;
+const DISK_W: f32 = 128.0;
+/// La de los otros discos es redonda.
+const OTHERS_W: f32 = PILL_H;
+/// Anillos que caben en ella.
+const RINGS: usize = 3;
 const GAP: f32 = 6.0;
 const MARGIN: f32 = 8.0;
 const SPARK_W: f32 = 48.0;
@@ -85,18 +97,106 @@ fn tenths_of_gb(bytes: u64) -> u32 {
     (bytes as f64 * 10.0 / f64::from(1u32 << 30)).round() as u32
 }
 
+/// La unidad de Windows, normalmente `C:`.
+fn system_drive() -> String {
+    std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())
+}
+
+/// Un disco (`C:`): % ocupado y GB libres, como los enseña el Explorador.
+fn space(drive: &str) -> Option<(u32, u32)> {
+    let (mut free, mut total) = (0u64, 0u64);
+    let root = HSTRING::from(format!("{drive}\\"));
+    // SAFETY: `root` vive toda la llamada y los otros punteros son locales.
+    unsafe { GetDiskFreeSpaceExW(&root, Some(&raw mut free), Some(&raw mut total), None) }.ok()?;
+    let used = 1.0 - free as f64 / total.max(1) as f64;
+    Some((percent(used as f32), (free >> 30) as u32))
+}
+
+/// % ocupado de los discos fijos que no son el de Windows, por orden de letra.
+fn other_disks() -> Vec<u32> {
+    let system = system_drive();
+    let all = fixed_drives().into_iter().filter(|d| !d.eq_ignore_ascii_case(&system));
+    fullest(all.filter_map(|d| space(&d)).map(|s| s.0).collect())
+}
+
+/// Los `RINGS` más llenos, sin cambiarlos de orden.
+fn fullest(mut used: Vec<u32>) -> Vec<u32> {
+    while used.len() > RINGS {
+        let least = (0..used.len()).min_by_key(|&i| used[i]).unwrap_or(0);
+        used.remove(least);
+    }
+    used
+}
+
+/// "296 GB", o "1.8 TB" si no cabe en tres cifras.
+fn size_text(gb: u32) -> String {
+    if gb < 1000 { format!("{gb} GB") } else { format!("{:.1} TB", f64::from(gb) / 1024.0) }
+}
+
 fn percent(v: f32) -> u32 {
     (v.clamp(0.0, 1.0) * 100.0).round() as u32
+}
+
+/// Qué pastillas se enseñan.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Shown {
+    pub(super) meters: Meters,
+    pub(super) disk: bool,
+    /// Los discos que no son el de Windows.
+    pub(super) others: bool,
+}
+
+impl Shown {
+    fn none(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Las que hay, de izquierda a derecha, con su sitio (izq, ancho) a
+    /// escala 100 %.
+    fn pills(self) -> impl Iterator<Item = (Pill, f32, f32)> {
+        let all = [
+            (Pill::Cpu, CPU_W, self.meters.cpu()),
+            (Pill::Ram, RAM_W, self.meters.ram()),
+            (Pill::Others, OTHERS_W, self.others),
+            (Pill::Disk, DISK_W, self.disk),
+        ];
+        let mut x = 0.0;
+        all.into_iter().filter(|p| p.2).map(move |(pill, w, _)| {
+            let at = x;
+            x += w + GAP;
+            (pill, at, w)
+        })
+    }
+
+    /// Ancho de la ventana a escala 100 %.
+    fn width(self) -> f32 {
+        self.pills().last().map_or(0.0, |(_, x, w)| x + w)
+    }
+
+    /// La pastilla bajo `x` (a escala 100 %).
+    fn at(self, x: f32) -> Option<Pill> {
+        self.pills().find(|(_, l, w)| (*l..l + w).contains(&x)).map(|p| p.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pill {
+    Cpu,
+    Ram,
+    Others,
+    Disk,
 }
 
 /// Todo lo que decide qué se ve: si no cambia, no se repinta.
 #[derive(Clone, PartialEq, Debug)]
 struct Look {
-    meters: Meters,
+    shown: Shown,
     cpu: u32,
     /// Alturas de la gráfica en píxeles.
     spark: [u8; HISTORY],
     ram: (u32, u32),
+    disk: (u32, u32),
+    others: Vec<u32>,
     light: bool,
     accent: [u32; 3],
     size: (i32, i32),
@@ -105,7 +205,7 @@ struct Look {
 
 pub(super) struct Stats {
     surf: Surface,
-    meters: Meters,
+    shown: Shown,
     scale: f32,
     pos: (i32, i32),
     owner: HWND,
@@ -113,6 +213,11 @@ pub(super) struct Stats {
     /// De la más vieja a la más nueva.
     history: [f32; HISTORY],
     ram: (u32, u32),
+    disk: (u32, u32),
+    /// % ocupado de cada uno de los otros discos.
+    others: Vec<u32>,
+    /// Lecturas que faltan para volver a mirar los discos.
+    disk_in: u32,
     /// Lo último pintado; `None` si la ventana está escondida.
     look: Option<Look>,
     listening: bool,
@@ -132,7 +237,7 @@ impl Stats {
             ..Default::default()
         });
         let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-        let title = w!("RG Tools - CPU and RAM");
+        let title = w!("RG Tools - CPU, RAM and disks");
         let hwnd = CreateWindowExW(ex, class, title, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst), None).ok()?;
         Self::on(hwnd, gfx)
     }
@@ -140,13 +245,16 @@ impl Stats {
     unsafe fn on(hwnd: HWND, gfx: &Gfx) -> Option<Self> {
         Some(Self {
             surf: Surface::new(hwnd, gfx)?,
-            meters: Meters::Off,
+            shown: Shown::default(),
             scale: 1.0,
             pos: (0, 0),
             owner: HWND::default(),
             before: None,
             history: [0.0; HISTORY],
             ram: (0, 0),
+            disk: (0, 0),
+            others: Vec::new(),
+            disk_in: 0,
             look: None,
             listening: false,
             screen_off: false,
@@ -154,13 +262,12 @@ impl Stats {
         })
     }
 
-    pub(super) unsafe fn set(&mut self, meters: Meters, gfx: &Gfx, theme: &Theme, widget: bool) {
-        if meters == self.meters {
+    pub(super) unsafe fn set(&mut self, shown: Shown, gfx: &Gfx, theme: &Theme, widget: bool) {
+        if shown == self.shown {
             return;
         }
-        let was_off = self.meters == Meters::Off;
-        self.meters = meters;
-        if meters != Meters::Off && !self.listening {
+        self.shown = shown;
+        if !shown.none() && !self.listening {
             // Avisos de pantalla apagada y de sesión bloqueada, para no
             // trabajar cuando nadie mira. Duran lo que la ventana.
             self.listening = true;
@@ -172,18 +279,15 @@ impl Stats {
             );
             let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
         }
-        if was_off || meters == Meters::Off {
-            self.wake(gfx, theme, widget);
-        } else {
-            self.show(gfx, theme, widget);
-        }
+        self.wake(gfx, theme, widget);
     }
 
     /// Arranca o para, según haya algo que enseñar y alguien delante.
     unsafe fn wake(&mut self, gfx: &Gfx, theme: &Theme, widget: bool) {
         // Lo que pasó mientras dormía no cuenta para la próxima lectura.
         self.before = None;
-        if self.meters == Meters::Off || self.screen_off || self.locked {
+        self.disk_in = 0;
+        if self.shown.none() || self.screen_off || self.locked {
             let _ = KillTimer(Some(self.surf.hwnd), T_SAMPLE);
             self.hide();
         } else {
@@ -207,7 +311,7 @@ impl Stats {
             self.hide();
             return;
         }
-        if self.meters.cpu() {
+        if self.shown.meters.cpu() {
             let now = Times::now();
             if let Some(v) = now.zip(self.before).and_then(|(n, b)| n.busy_since(b)) {
                 self.history.rotate_left(1);
@@ -215,10 +319,28 @@ impl Stats {
             }
             self.before = now;
         }
-        if self.meters.ram() {
+        if self.shown.meters.ram() {
             self.ram = memory().unwrap_or(self.ram);
         }
+        if self.shown.disk || self.shown.others {
+            if self.disk_in == 0 {
+                if self.shown.disk {
+                    self.disk = space(&system_drive()).unwrap_or(self.disk);
+                }
+                if self.shown.others {
+                    self.others = other_disks();
+                }
+                self.disk_in = DISK_EVERY;
+            }
+            self.disk_in -= 1;
+        }
         self.show(gfx, theme, widget);
+    }
+
+    /// Las pastillas que tienen algo que enseñar: sin otros discos, la suya no
+    /// sale.
+    fn visible(&self) -> Shown {
+        Shown { others: self.shown.others && !self.others.is_empty(), ..self.shown }
     }
 
     /// Coloca la ventana y la repinta, solo si algo se ve distinto.
@@ -229,10 +351,11 @@ impl Stats {
     }
 
     unsafe fn show(&mut self, gfx: &Gfx, theme: &Theme, widget: bool) {
-        let Some(tb) = taskbar() else { return self.hide() };
+        let shown = self.visible();
+        let Some(tb) = taskbar().filter(|_| !shown.none()) else { return self.hide() };
         let s = tb.scale;
         self.scale = s;
-        let w = (width(self.meters) * s).round() as i32;
+        let w = (shown.width() * s).round() as i32;
         self.surf.resize(w, tb.rect.bottom - tb.rect.top);
         // Con los iconos a la izquierda, el widget de música ya está junto al
         // área de notificación: se le deja su sitio entero, suene algo o no.
@@ -255,13 +378,15 @@ impl Stats {
     }
 
     fn now(&self, theme: &Theme) -> Look {
-        let (cpu, ram) = (self.meters.cpu(), self.meters.ram());
+        let (cpu, ram) = (self.shown.meters.cpu(), self.shown.meters.ram());
         let a = theme.accent;
         Look {
-            meters: self.meters,
+            shown: self.visible(),
             cpu: if cpu { percent(self.history[HISTORY - 1]) } else { 0 },
             spark: if cpu { self.history.map(|v| (v * SPARK_H * self.scale).round() as u8) } else { [0; HISTORY] },
             ram: if ram { self.ram } else { (0, 0) },
+            disk: if self.shown.disk { self.disk } else { (0, 0) },
+            others: if self.shown.others { self.others.clone() } else { Vec::new() },
             light: theme.light,
             accent: [a.r, a.g, a.b].map(f32::to_bits),
             size: (self.surf.w, self.surf.h),
@@ -273,13 +398,14 @@ impl Stats {
         let rt = &self.surf.rt;
         rt.BeginDraw();
         rt.Clear(Some(&rgba(0, 0.0)));
-        let mut x = 0.0;
-        if self.meters.cpu() {
-            self.draw_cpu(gfx, theme, x);
-            x += (CPU_W + GAP) * self.scale;
-        }
-        if self.meters.ram() {
-            self.draw_ram(gfx, theme, x);
+        for (pill, x, _) in self.visible().pills() {
+            let x = x * self.scale;
+            match pill {
+                Pill::Cpu => self.draw_cpu(gfx, theme, x),
+                Pill::Ram => self.draw_ram(gfx, theme, x),
+                Pill::Others => self.draw_others(gfx, theme, x),
+                Pill::Disk => self.draw_disk(gfx, theme, x),
+            }
         }
         let _ = rt.EndDraw(None, None);
     }
@@ -336,10 +462,8 @@ impl Stats {
         let s = self.scale;
         let cy = self.pill(theme, x, RAM_W);
         let (pct, gb) = self.ram;
-        let (cx, r) = (x + 20.0 * s, 10.0 * s);
-        self.stroke(gfx, &arc(cx, cy, r, 1.0), 2.4, rgba(theme.fg(), 0.15));
-        let c = if pct >= HIGH { rgba(WARN, 1.0) } else { theme.accent };
-        self.stroke(gfx, &arc(cx, cy, r, pct as f32 / 100.0), 2.4, c);
+        let cx = x + 20.0 * s;
+        self.ring(gfx, theme, (cx, cy, 10.0), pct, HIGH);
         // Un módulo de memoria: caja y tres patas.
         let dim = rgba(theme.fg(), 0.7);
         self.frame(cx, cy - 0.7 * s, 4.5, 2.4, dim);
@@ -348,6 +472,44 @@ impl Stats {
         }
         let end = self.label(gfx, &format!("{pct}%"), true, x + 37.0 * s, cy, rgba(theme.fg(), 0.95));
         self.label(gfx, &format!("{}.{} GB", gb / 10, gb % 10), false, end + 5.0 * s, cy, rgba(theme.fg(), 0.65));
+    }
+
+    unsafe fn draw_disk(&self, gfx: &Gfx, theme: &Theme, x: f32) {
+        let s = self.scale;
+        let cy = self.pill(theme, x, DISK_W);
+        let (used, free) = self.disk;
+        let cx = x + 20.0 * s;
+        self.ring(gfx, theme, (cx, cy, 10.0), used, FULL);
+        // Un disco: caja con su ranura.
+        let dim = rgba(theme.fg(), 0.7);
+        self.frame(cx, cy, 5.0, 2.8, dim);
+        self.line((cx - 2.5 * s, cy), (cx + 2.5 * s, cy), 1.1, dim);
+        let end = self.label(gfx, &size_text(free), true, x + 37.0 * s, cy, rgba(theme.fg(), 0.95));
+        self.label(gfx, "free", false, end + 5.0 * s, cy, rgba(theme.fg(), 0.65));
+    }
+
+    /// Un anillo por disco, el primero por fuera, cada uno en un tono vecino
+    /// del acento.
+    unsafe fn draw_others(&self, gfx: &Gfx, theme: &Theme, x: f32) {
+        let cy = self.pill(theme, x, OTHERS_W);
+        let cx = x + OTHERS_W / 2.0 * self.scale;
+        for (i, used) in self.others.iter().enumerate() {
+            let c = rgba(crate::art::kin(hex(theme.accent), i), 1.0);
+            self.arc_of(gfx, theme, (cx, cy, 11.5 - 3.8 * i as f32), *used, c);
+        }
+    }
+
+    /// Anillo con `pct` lleno y radio `r` (a escala 100 %); desde `warn`, en
+    /// naranja.
+    unsafe fn ring(&self, gfx: &Gfx, theme: &Theme, (cx, cy, r): (f32, f32, f32), pct: u32, warn: u32) {
+        let c = if pct >= warn { rgba(WARN, 1.0) } else { theme.accent };
+        self.arc_of(gfx, theme, (cx, cy, r), pct, c);
+    }
+
+    unsafe fn arc_of(&self, gfx: &Gfx, theme: &Theme, (cx, cy, r): (f32, f32, f32), pct: u32, c: D2D1_COLOR_F) {
+        let r = r * self.scale;
+        self.stroke(gfx, &arc(cx, cy, r, 1.0), 2.4, rgba(theme.fg(), 0.15));
+        self.stroke(gfx, &arc(cx, cy, r, pct as f32 / 100.0), 2.4, c);
     }
 
     /// Caja de `2w` × `2h` (a escala 100 %) sin relleno.
@@ -401,14 +563,10 @@ impl Stats {
     }
 }
 
-/// Ancho de la ventana a escala 100 %.
-fn width(m: Meters) -> f32 {
-    match m {
-        Meters::Off => 0.0,
-        Meters::Cpu => CPU_W,
-        Meters::Ram => RAM_W,
-        Meters::Both => CPU_W + GAP + RAM_W,
-    }
+/// 0xRRGGBB de un color de Direct2D.
+fn hex(c: D2D1_COLOR_F) -> u32 {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    q(c.r) << 16 | q(c.g) << 8 | q(c.b)
 }
 
 /// Arco desde arriba, en el sentido del reloj; `part` = 1 es la vuelta entera.
@@ -426,12 +584,20 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
     match m {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONUP => {
+            let x = super::mouse_xy(lp).0;
+            // CPU y RAM, el Administrador de tareas; el disco, su carpeta; los
+            // otros, "Este equipo", que los enseña todos.
+            let what = match with_state(|s| s.stats.visible().at(x / s.stats.scale)).flatten() {
+                Some(Pill::Disk) => format!("{}\\", system_drive()),
+                Some(Pill::Others) => "shell:MyComputerFolder".into(),
+                Some(_) => "taskmgr.exe".into(),
+                None => return LRESULT(0),
+            };
             // En otro hilo: abrir un programa puede tardar.
-            let _ = std::thread::Builder::new().name("rg-taskmgr".into()).spawn(|| {
-                // SAFETY: cadenas constantes; el resto de punteros, nulos.
-                unsafe {
-                    ShellExecuteW(None, w!("open"), w!("taskmgr.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
-                };
+            let _ = std::thread::Builder::new().name("rg-open".into()).spawn(move || {
+                let what = HSTRING::from(what);
+                // SAFETY: `what` vive toda la llamada; el resto de punteros, nulos.
+                unsafe { ShellExecuteW(None, w!("open"), &what, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
             });
             return LRESULT(0);
         }
@@ -470,6 +636,53 @@ mod tests {
     }
 
     #[test]
+    fn disk_reads_and_writes_short() {
+        let (used, _) = space(&system_drive()).unwrap();
+        assert!((1..=100).contains(&used));
+        assert_eq!([size_text(296), size_text(999), size_text(1843)], ["296 GB", "999 GB", "1.8 TB"]);
+    }
+
+    /// El de Windows no está entre los otros, y si hay más de los que caben
+    /// quedan los más llenos en su orden.
+    #[test]
+    fn other_disks_leave_out_the_windows_one() {
+        let fixed = fixed_drives().len();
+        let others = other_disks();
+        assert!(others.len() <= RINGS.min(fixed.saturating_sub(1)));
+        assert!(others.iter().all(|u| *u <= 100));
+        assert_eq!(space("no es un disco"), None);
+        assert_eq!(fullest(vec![91, 75]), [91, 75]);
+        assert_eq!(fullest(vec![10, 91, 5, 75]), [10, 91, 75]);
+    }
+
+    /// Sin otros discos, su pastilla no deja un círculo vacío.
+    #[test]
+    fn without_other_disks_there_is_no_pill() {
+        // SAFETY: todo se crea, se usa y se suelta en este hilo.
+        unsafe {
+            let gfx = Gfx::new().unwrap();
+            let mut st = Stats::on(HWND::default(), &gfx).unwrap();
+            st.shown.others = true;
+            assert!(st.visible().none());
+            st.others = vec![91, 75];
+            assert_eq!(st.visible().at(1.0), Some(Pill::Others));
+        }
+    }
+
+    #[test]
+    fn a_click_lands_on_the_pill_under_it() {
+        let all = Shown { meters: Meters::Both, disk: true, others: true };
+        assert_eq!(all.at(5.0), Some(Pill::Cpu));
+        assert_eq!(all.at(CPU_W + 1.0), None);
+        assert_eq!(all.at(CPU_W + GAP + 1.0), Some(Pill::Ram));
+        assert_eq!(all.at(CPU_W + RAM_W + 2.0 * GAP + 1.0), Some(Pill::Others));
+        assert_eq!(all.at(all.width() - 1.0), Some(Pill::Disk));
+        let only = Shown { meters: Meters::Off, disk: true, others: false };
+        assert!(!only.none() && only.at(1.0) == Some(Pill::Disk));
+        assert!((only.width() - DISK_W).abs() < 0.01 && Shown::default().none());
+    }
+
+    #[test]
     fn the_ring_starts_on_top_and_closes() {
         let near = |p: Vector2, x: f32, y: f32| (p.X - x).abs() < 0.01 && (p.Y - y).abs() < 0.01;
         let full = arc(0.0, 0.0, 10.0, 1.0);
@@ -492,9 +705,13 @@ mod tests {
 
             let theme = Theme::with(false);
             let mut st = Stats::on(HWND::default(), &gfx).unwrap();
-            st.meters = Meters::Cpu;
+            let disk = wide("999 GB", DWRITE_FONT_WEIGHT_SEMI_BOLD) + 5.0 + wide("free", DWRITE_FONT_WEIGHT_NORMAL);
+            assert!(37.0 + disk <= DISK_W - 6.0, "{disk}");
+            st.shown.meters = Meters::Cpu;
             let was = st.now(&theme);
             st.ram = (50, 80);
+            st.disk = (50, 80);
+            st.others = vec![50];
             assert_eq!(st.now(&theme), was);
             st.history[HISTORY - 1] = 0.5;
             assert_ne!(st.now(&theme), was);
@@ -502,7 +719,7 @@ mod tests {
     }
 
     /// En la barra de tareas de verdad durante `RG_STATS_LIVE` segundos:
-    /// enseña las dos pastillas y dice cuánta CPU gasta el proceso.
+    /// enseña las cuatro pastillas y dice cuánta CPU gasta el proceso.
     #[test]
     #[ignore = "abre una ventana; mide el consumo"]
     fn live() {
@@ -516,7 +733,7 @@ mod tests {
             f64::from(k.dwLowDateTime) / 1e7 + f64::from(u.dwLowDateTime) / 1e7
         };
         let ov = crate::overlay::Overlay::spawn(false, false, false, |_| {});
-        ov.set_meters(Meters::Both);
+        ov.set_meters(Meters::Both, true, true);
         std::thread::sleep(std::time::Duration::from_secs(3));
         let (t0, at) = (spent(), std::time::Instant::now());
         std::thread::sleep(std::time::Duration::from_secs(secs));

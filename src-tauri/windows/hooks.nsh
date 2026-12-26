@@ -8,9 +8,27 @@
 ; ruta, que es otra.
 
 ; La app se llama "RG Tools" para el usuario, pero PRODUCTNAME sigue siendo
-; MusicRG: de él salen la carpeta de instalación y las claves del registro, y
-; cambiarlo haría que una actualización instalara otra app al lado. Por eso
-; aquí se cambian solo los nombres que se ven.
+; MusicRG: de él salen las claves del registro, y cambiarlo haría que una
+; actualización instalara otra app al lado. Por eso aquí se cambian los nombres
+; que se ven y la carpeta de instalación, que pasa de %LOCALAPPDATA%\MusicRG a
+; %LOCALAPPDATA%\RG Tools (una elegida a mano se respeta).
+
+; La carpeta antigua, si esta instalación viene de ella; si no, vacía.
+Var RgOldDir
+
+; Un acceso directo que apuntaba a la carpeta antigua pasa a la nueva.
+!macro RG_MOVE_SHORTCUT lnk
+  !insertmacro IsShortcutTarget "${lnk}" "$RgOldDir\${MAINBINARYNAME}.exe"
+  Pop $0
+  ${If} $0 = 1
+    !insertmacro SetShortcutTarget "${lnk}" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${EndIf}
+!macroend
+
+!macro RG_MOVE_SHORTCUTS dir
+  !insertmacro RG_MOVE_SHORTCUT "${dir}\RG Tools.lnk"
+  !insertmacro RG_MOVE_SHORTCUT "${dir}\${PRODUCTNAME}.lnk"
+!macroend
 
 ; El acceso directo de MusicRG en `dir` (si es nuestro) pasa a "RG Tools".
 !macro RG_RENAME_SHORTCUT dir
@@ -53,6 +71,19 @@ Function .onGUIEnd
 FunctionEnd
 
 !macro NSIS_HOOK_PREINSTALL
+  StrCpy $RgOldDir ""
+  ${If} $INSTDIR == "$LOCALAPPDATA\${PRODUCTNAME}"
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      StrCpy $RgOldDir $INSTDIR
+      !insertmacro CheckIfAppIsRunning "$RgOldDir\${MAINBINARYNAME}.exe" "RG Tools"
+    ${EndIf}
+    StrCpy $INSTDIR "$LOCALAPPDATA\RG Tools"
+    SetOutPath $INSTDIR
+  ${EndIf}
+  ; Lo que Explorer aún tenía cargado al cambiar de carpeta. RMDir solo borra
+  ; la carpeta si está vacía.
+  Delete "$LOCALAPPDATA\${PRODUCTNAME}\musicrg_tap.dll.*.old"
+  RMDir "$LOCALAPPDATA\${PRODUCTNAME}"
   ; Restos de actualizaciones anteriores que Explorer ya soltó. Las que
   ; sigan cargadas no se pueden borrar y se quedan para la próxima vez.
   Delete "$INSTDIR\musicrg_tap.dll.*.old"
@@ -69,6 +100,27 @@ FunctionEnd
   ; aquí como musicrg_tap-<huella>.dll. Ya no se usan.
   Delete "$INSTDIR\musicrg_tap-*.dll"
   Delete "$INSTDIR\musicrg_tap-*.tmp"
+  ; Viene de la carpeta antigua: accesos directos, arranque con Windows y
+  ; fuera los archivos del programa. Los índices y el registro de errores los
+  ; pasa la app al abrirse (`settings::migrate_local`).
+  ${If} $RgOldDir != ""
+    !insertmacro RG_MOVE_SHORTCUTS "$SMPROGRAMS"
+    !insertmacro RG_MOVE_SHORTCUTS "$DESKTOP"
+    !insertmacro RG_MOVE_SHORTCUTS "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ${If} $0 == '"$RgOldDir\${MAINBINARYNAME}.exe" --autostart'
+      WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
+    ${EndIf}
+    Delete "$RgOldDir\${MAINBINARYNAME}.exe"
+    Delete "$RgOldDir\uninstall.exe"
+    Delete "$RgOldDir\musicrg_tap-*.dll"
+    Delete "$RgOldDir\musicrg_tap.dll"
+    ${If} ${FileExists} "$RgOldDir\musicrg_tap.dll"
+      System::Call "kernel32::GetTickCount() i .r0"
+      Rename "$RgOldDir\musicrg_tap.dll" "$RgOldDir\musicrg_tap.dll.$0.old"
+    ${EndIf}
+    RMDir "$RgOldDir"
+  ${EndIf}
   ; El nombre en "Aplicaciones instaladas", el menú Inicio y el escritorio.
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "RG Tools"
   !insertmacro RG_RENAME_SHORTCUT "$SMPROGRAMS"

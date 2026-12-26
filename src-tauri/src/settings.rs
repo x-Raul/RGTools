@@ -493,9 +493,8 @@ fn minutes_from_json(v: &Value) -> u32 {
     v["screen_off_minutes"].as_u64().map_or(SCREEN_OFF_DEFAULT, |m| m.clamp(1, 240) as u32)
 }
 
-/// Carpeta de los ajustes dentro de `%APPDATA%`, y la que usaba la app cuando
-/// se llamaba `MusicRG`. La de instalación (`%LOCALAPPDATA%\MusicRG`) no
-/// cambia: de ella dependen el actualizador y el arranque con Windows.
+/// Carpeta de la app dentro de `%APPDATA%` (ajustes) y de `%LOCALAPPDATA%`
+/// (índices, registro e instalación), y la que usaba cuando se llamaba `MusicRG`.
 const DIR: &str = "RG Tools";
 const OLD_DIR: &str = "MusicRG";
 
@@ -517,14 +516,50 @@ pub fn migrate_dir(dir: &std::path::Path) {
         let _ = std::fs::rename(&old, &new);
         return;
     }
-    for e in std::fs::read_dir(&old).into_iter().flatten().flatten() {
+    move_missing(&old, &new, |_| true);
+}
+
+/// Pasa de `old` a `new` lo que en `new` no exista y `pick` acepte (por
+/// nombre), y borra `old` solo si quedó vacía.
+fn move_missing(old: &std::path::Path, new: &std::path::Path, pick: impl Fn(&str) -> bool) {
+    for e in std::fs::read_dir(old).into_iter().flatten().flatten() {
         let to = new.join(e.file_name());
-        if !to.exists() {
+        if pick(&e.file_name().to_string_lossy().to_lowercase()) && !to.exists() {
             let _ = std::fs::rename(e.path(), to);
         }
     }
-    // Solo se borra si quedó vacía.
-    let _ = std::fs::remove_dir(&old);
+    let _ = std::fs::remove_dir(old);
+}
+
+/// `%LOCALAPPDATA%\RG Tools`: índices del buscador y registro de errores,
+/// junto a la app instalada.
+pub fn local_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(DIR))
+}
+
+/// Lo mismo que `migrate_dir` para `%LOCALAPPDATA%`, antes de abrir nada de
+/// ahí. Los archivos del programa son cosa del instalador (`hooks.nsh`).
+pub fn migrate_local() {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        migrate_local_in(std::path::Path::new(&base));
+    }
+}
+
+fn migrate_local_in(base: &std::path::Path) {
+    let (new, old) = (base.join(DIR), base.join(OLD_DIR));
+    if !old.is_dir() || std::fs::create_dir_all(&new).is_err() {
+        return;
+    }
+    // La DLL que Explorer tenía cargada al actualizar: se va cuando la suelta.
+    for e in std::fs::read_dir(&old).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with("musicrg_tap.dll.") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    move_missing(&old, &new, |n| {
+        n != "musicrg.exe" && n != "uninstall.exe" && !n.starts_with("musicrg_tap")
+    });
 }
 
 fn path(dir: &std::path::Path) -> PathBuf {
@@ -927,6 +962,26 @@ mod tests {
         assert_eq!(super::read(&dir)["widget_offset"], 200);
         assert!(new.join("theme.css").is_file() && old.join("settings.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_data_moves_but_not_the_program() {
+        let base = temp_dir("local");
+        let (new, old) = (base.join(super::DIR), base.join(super::OLD_DIR));
+        let _ = std::fs::create_dir_all(old.join("logs"));
+        for f in ["search.idx", "vectors.idx", "logs/rgtools.log", "musicrg.exe", "musicrg_tap.dll", "musicrg_tap.dll.9.old"] {
+            let _ = std::fs::write(old.join(f), f);
+        }
+        super::migrate_local_in(&base);
+        assert!(["search.idx", "vectors.idx", "logs/rgtools.log"].iter().all(|f| new.join(f).is_file()));
+        assert!(old.join("musicrg.exe").is_file() && old.join("musicrg_tap.dll").is_file());
+        assert!(!old.join("musicrg_tap.dll.9.old").exists() && !new.join("musicrg.exe").exists());
+        // Quitado el programa (lo hace el instalador), la carpeta desaparece.
+        let _ = std::fs::remove_file(old.join("musicrg.exe"));
+        let _ = std::fs::remove_file(old.join("musicrg_tap.dll"));
+        super::migrate_local_in(&base);
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

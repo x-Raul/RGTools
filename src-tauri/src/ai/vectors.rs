@@ -5,7 +5,7 @@
 //! La búsqueda es por fuerza bruta (100 000 trozos ≈ 50 MB, unos ms): sin
 //! HNSW ni base de datos hasta que haga falta.
 //!
-//! Archivo: `%LOCALAPPDATA%\MusicRG\vectors.idx`. En la cabecera va el `id`
+//! Archivo: `%LOCALAPPDATA%\RG Tools\vectors.idx`. En la cabecera va el `id`
 //! del modelo: si se cambia de modelo en `ai.json`, el índice viejo no vale y
 //! se rehace solo.
 //!
@@ -256,7 +256,7 @@ impl<'a> Reader<'a> {
 }
 
 pub fn path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("MusicRG").join("vectors.idx"))
+    crate::settings::local_dir().map(|d| d.join("vectors.idx"))
 }
 
 /// El índice guardado, si es del mismo modelo; si no, uno vacío.

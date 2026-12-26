@@ -43,7 +43,7 @@ mod bench {
         e.scan_now();
         println!("indexed {} entries in {:.2?}", e.len(), t.elapsed());
         let t = std::time::Instant::now();
-        let p = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("MusicRG\\search.idx");
+        let p = crate::settings::local_dir().unwrap_or_default().join("search.idx");
         let bytes = std::fs::read(&p).unwrap_or_default();
         let ix = super::index::Index::from_bytes(&bytes);
         println!("cache {} MB loaded in {:.2?} ok={}", bytes.len() >> 20, t.elapsed(), ix.is_some());

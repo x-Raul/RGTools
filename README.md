@@ -501,11 +501,11 @@ powershell -File scripts/publish.ps1
 | `%LOCALAPPDATA%\com.xraul.musicrg\` | Perfil de WebView2: cookies, sesión de Apple ID, caché. |
 | `%APPDATA%\RG Tools\settings.json.bak`, `.bad` | Copia de los últimos ajustes buenos y, si el archivo se dañó, el dañado. |
 | `%APPDATA%\RG Tools\ai.json` | Rutas y opciones de la IA local. |
-| `%LOCALAPPDATA%\MusicRG\search.idx` | Nombres de los archivos y carpetas de tus discos, para el buscador. |
-| `%LOCALAPPDATA%\MusicRG\vectors.idx` | Índice de la IA local: rutas y vectores, no el texto (solo si está instalada). |
-| `%LOCALAPPDATA%\MusicRG\logs\` | Registro de errores. Sin canciones, búsquedas ni nombres de archivos. |
+| `%LOCALAPPDATA%\RG Tools\search.idx` | Nombres de los archivos y carpetas de tus discos, para el buscador. |
+| `%LOCALAPPDATA%\RG Tools\vectors.idx` | Índice de la IA local: rutas y vectores, no el texto (solo si está instalada). |
+| `%LOCALAPPDATA%\RG Tools\logs\` | Registro de errores. Sin canciones, búsquedas ni nombres de archivos. |
 | `%APPDATA%\RG Tools\theme.css` | Tu tema personalizado (solo si lo creas). |
-| `%LOCALAPPDATA%\MusicRG\musicrg_tap.dll` | La DLL de Taskbar background, que Explorer carga (solo si eliges Clear o Blur). La instala el instalador junto a `musicrg.exe`. |
+| `%LOCALAPPDATA%\RG Tools\musicrg_tap.dll` | La DLL de Taskbar background, que Explorer carga (solo si eliges Clear o Blur). La instala el instalador junto a `musicrg.exe`. |
 | `%APPDATA%\RG Tools\settings.json` | Opciones de la bandeja (widget, aviso de Bloq Mayús, Keep PC awake, Screen care, Always on top...), la última lista de Pinned, los minutos que el buscador sigue listo (`search_awake_minutes`, de 1 a 240, o `"always"`), y `widget_offset` y `screen_off_minutes` si los pones. |
 
 Para **cerrar sesión del todo** o empezar de cero: sal de RG Tools desde la bandeja y borra `%LOCALAPPDATA%\com.xraul.musicrg\`. Desinstalar la app no borra estas carpetas.

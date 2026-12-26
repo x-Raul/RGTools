@@ -1,4 +1,4 @@
-//! Registro de errores: `%LOCALAPPDATA%\MusicRG\logs\rgtools.log`.
+//! Registro de errores: `%LOCALAPPDATA%\RG Tools\logs\rgtools.log`.
 //!
 //! En release no hay consola, así que sin esto un fallo no deja rastro. Solo
 //! errores y arranques, nunca datos del usuario: ni canciones, ni búsquedas,
@@ -16,7 +16,7 @@ const MAX_BYTES: u64 = 512 * 1024;
 static WRITE: Mutex<()> = Mutex::new(());
 
 pub fn dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("MusicRG").join("logs"))
+    crate::settings::local_dir().map(|d| d.join("logs"))
 }
 
 /// Una línea en el registro (y en la consola, en desarrollo).

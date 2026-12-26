@@ -24,7 +24,7 @@ fn main() {
 
 /// El nombre que Windows enseña del .exe (Administrador de tareas, mezclador,
 /// propiedades) es "RG Tools". `productName` sigue siendo `MusicRG` porque de
-/// él salen la carpeta de instalación y las claves del registro: cambiarlo
+/// él salen las claves del registro: cambiarlo
 /// haría que una actualización instalara otra app al lado. Aquí solo se cambia
 /// para los datos de versión que incrusta `tauri-build`.
 fn visible_name() {

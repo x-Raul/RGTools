@@ -55,6 +55,10 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run build
+      - name: Actualizar desde la 4.1.4 (cambio de carpeta)
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./scripts/test-upgrade.ps1 -Installer (Get-Item src-tauri/target/release/bundle/nsis/*-setup.exe).FullName
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MusicRG-windows

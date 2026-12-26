@@ -457,7 +457,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn cache_path() -> Option<std::path::PathBuf> {
-    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("MusicRG");
+    let dir = crate::settings::local_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("search.idx"))
 }

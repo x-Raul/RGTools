@@ -160,6 +160,7 @@ fn main() {
     if timer::helper_main() {
         return;
     }
+    settings::migrate_local();
     log::init();
     // Solo en desarrollo: MUSICRG_OSD_DEMO=1 alterna el aviso de Bloq Mayús
     // cada pocos segundos y deja convivir con la MusicRG instalada.

@@ -292,6 +292,11 @@ pub struct App {
 }
 
 impl App {
+    /// Si es el programa `exe` y suena ahora.
+    pub fn sounds_from(&self, exe: &str) -> bool {
+        matches!(&self.icon, IconSrc::File(p) if crate::browser_tab::is_exe(p, exe)) && self.peak() > HEARD
+    }
+
     /// Pico actual (0-1), el mayor de sus sesiones.
     pub fn peak(&self) -> f32 {
         self.sessions
@@ -738,6 +743,15 @@ enum Proc {
     /// Vive, pero no deja leer su ruta (de otro usuario, protegido...).
     Hidden,
     Path(PathBuf),
+}
+
+/// La ruta del ejecutable de un proceso, si se deja leer.
+pub fn exe_path(pid: u32) -> Option<PathBuf> {
+    // SAFETY: solo abre el proceso para leer su ruta y lo cierra.
+    match unsafe { process_path(pid) } {
+        Proc::Path(p) => Some(p),
+        _ => None,
+    }
 }
 
 unsafe fn process_path(pid: u32) -> Proc {

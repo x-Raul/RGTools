@@ -6,6 +6,7 @@ mod audio;
 mod autostart;
 mod awake;
 mod bars;
+mod browser_tab;
 mod swell;
 mod lock;
 mod log;

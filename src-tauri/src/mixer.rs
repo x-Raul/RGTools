@@ -1366,6 +1366,10 @@ impl Ui {
         if self.mixer.idle_woke() {
             self.refresh();
         }
+        if let Some(m) = &mut self.media {
+            let apps = &self.mixer.apps;
+            m.poll(&|exe| apps.iter().any(|a| a.sounds_from(exe)));
+        }
         let peaks: Vec<f32> = self.mixer.apps.iter().map(App::peak).collect();
         if self.mixer.hear(&peaks) {
             self.resort_pending = true;

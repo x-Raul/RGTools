@@ -8,7 +8,7 @@
 //! solo deja un mensaje en la ventana; la relectura se hace allí.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
@@ -21,6 +21,8 @@ use windows::Media::Control::{
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+use crate::browser_tab::{self, Tab};
 
 /// Cambió algo de lo que suena.
 pub const WM_MEDIA: u32 = WM_APP + 13;
@@ -150,6 +152,41 @@ fn apply_page_time(now: &mut Now) {
 /// canción) antes de pasar a otra que suene.
 const STICKY: Duration = Duration::from_secs(3);
 
+/// Cada cuánto se buscan las pestañas que suenan (solo con la sesión de un
+/// navegador en pausa y sonido saliendo de él).
+const TAB_EVERY: Duration = Duration::from_millis(1500);
+/// Tras pausar o reanudar una pestaña desde aquí, lo que tarda el navegador
+/// en poner o quitar su marca de audio: mientras, no se le hace caso.
+const TAB_HOLD: Duration = Duration::from_secs(3);
+
+/// La otra pestaña del navegador que suena, compartida con el hilo que la
+/// busca.
+#[derive(Default)]
+struct TabState {
+    tab: Option<Tab>,
+    busy: bool,
+    last: Option<Instant>,
+    pressed: Option<Instant>,
+}
+
+impl TabState {
+    /// Guarda lo que encontró una búsqueda. Devuelve si cambia lo que se ve.
+    fn found(&mut self, tab: Option<Tab>) -> bool {
+        self.busy = false;
+        if self.pressed.is_some_and(|t| t.elapsed() < TAB_HOLD) || self.tab == tab {
+            return false;
+        }
+        self.tab = tab;
+        true
+    }
+}
+
+/// Si ya toca dejar de esperar a una sesión en pausa. Windows no avisa al
+/// cumplirse el plazo: hay que mirarlo.
+fn wait_over(playing: bool, heard: Option<Duration>) -> bool {
+    !playing && heard.is_some_and(|t| t >= STICKY)
+}
+
 struct Hook {
     session: Session,
     tokens: [i64; 3],
@@ -163,6 +200,13 @@ pub struct Media {
     session: Option<Session>,
     /// Cuándo sonaba por última vez la sesión que se enseña.
     heard: Option<Instant>,
+    /// Lo que dice Windows de esa sesión (`now` puede ser el de una pestaña).
+    session_playing: bool,
+    session_title: String,
+    /// El navegador de la sesión, si lo es.
+    browser: Option<&'static str>,
+    /// Se cambia por otro para olvidar la pestaña y la búsqueda en marcha.
+    tab: Arc<Mutex<TabState>>,
     pub now: Now,
     /// Carátula de `now.art_key` (bytes de la imagen tal cual).
     pub art: Option<Vec<u8>>,
@@ -197,6 +241,10 @@ impl Media {
             hook: None,
             session: None,
             heard: None,
+            session_playing: false,
+            session_title: String::new(),
+            browser: None,
+            tab: Arc::default(),
             now: Now::default(),
             art: None,
         };
@@ -225,12 +273,71 @@ impl Media {
         self.session = session;
         self.now = self.session.as_ref().map_or_default(read);
         apply_page_time(&mut self.now);
+        self.session_playing = self.now.playing;
+        self.session_title.clone_from(&self.now.title);
+        self.browser = self
+            .session
+            .as_ref()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .and_then(|id| browser_tab::browser_exe(&id.to_string()));
+        let tab = crate::lock::lock(&self.tab).tab.clone();
+        if let Some(t) = tab {
+            if same && !self.session_playing && t.title != self.session_title {
+                self.now = tab_now(&self.now.app, &t);
+                self.art = None;
+                return;
+            }
+            // Windows ya cuenta lo que suena.
+            self.tab = Arc::default();
+        }
         // La carátula se vuelve a leer siempre: el navegador cambia primero
         // el título y la imagen llega después (o sigue la de la canción
         // anterior un momento). La clave lleva su huella, así que el
         // mezclador la vuelve a convertir solo si cambió.
         self.art = self.session.as_ref().and_then(thumbnail);
         self.now.art_key = art_key(&self.now.art_key, self.art.as_deref());
+    }
+
+    /// En cada vuelta del mezclador: lo que Windows no avisa. `sounding` dice
+    /// si sale sonido de un ejecutable.
+    pub fn poll(&mut self, sounding: &dyn Fn(&str) -> bool) {
+        if wait_over(self.session_playing, self.heard.map(|t| t.elapsed())) {
+            self.heard = None;
+            post(self.hwnd);
+        }
+        if self.session_playing || self.heard.is_some() {
+            return;
+        }
+        let Some(exe) = self.browser else { return };
+        let mut st = crate::lock::lock(&self.tab);
+        if st.busy || st.last.is_some_and(|t| t.elapsed() < TAB_EVERY) || (st.tab.is_none() && !sounding(exe)) {
+            return;
+        }
+        st.last = Some(Instant::now());
+        let (keep, paused) = (st.tab.clone(), self.session_title.clone());
+        let (shared, hwnd) = (self.tab.clone(), self.hwnd);
+        st.busy = std::thread::Builder::new()
+            .name("rg-tab".into())
+            .spawn(move || {
+                let tab = browser_tab::scan(exe, &paused, keep.as_ref());
+                if crate::lock::lock(&shared).found(tab) {
+                    post(hwnd);
+                }
+            })
+            .is_ok();
+    }
+
+    /// Pausa o reanuda la pestaña que se enseña. `false` si no es una pestaña.
+    fn toggle_tab(&mut self) -> bool {
+        let mut st = crate::lock::lock(&self.tab);
+        let (Some(exe), Some(tab)) = (self.browser, st.tab.as_mut()) else { return false };
+        // Se ve ya cambiado, sin esperar al navegador.
+        tab.playing = !tab.playing;
+        self.now.playing = tab.playing;
+        let tab = tab.clone();
+        st.pressed = Some(Instant::now());
+        let _ = std::thread::Builder::new().name("rg-tab-cmd".into()).spawn(move || browser_tab::toggle(exe, &tab));
+        true
     }
 
     /// La que se enseña mientras suene (o acabe de sonar: entre canción y
@@ -267,7 +374,10 @@ impl Media {
     // del reproductor propio van por su página (el puente de medios,
     // `window.__rg`): Apple Music no atiende todas las de Windows.
 
-    pub fn toggle(&self) {
+    pub fn toggle(&mut self) {
+        if self.toggle_tab() {
+            return;
+        }
         if self.now.own && crate::media::page_cmd("toggle") {
             return;
         }
@@ -346,6 +456,19 @@ impl Drop for Media {
         self.unhook();
         let _ = self.mgr.RemoveCurrentSessionChanged(self.tokens[0]);
         let _ = self.mgr.RemoveSessionsChanged(self.tokens[1]);
+    }
+}
+
+/// Lo que se sabe de una pestaña: ni carátula ni línea de tiempo.
+fn tab_now(app: &str, t: &Tab) -> Now {
+    Now {
+        app: app.to_owned(),
+        title: t.title.clone(),
+        artist: t.site.to_owned(),
+        art_key: format!("tab|{}|-", t.title),
+        playing: t.playing,
+        can_play: t.can_toggle,
+        ..Now::default()
     }
 }
 
@@ -484,7 +607,17 @@ fn thumbnail(s: &Session) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_page_time, art_key, clock, fallback_name, page_time, Loop, Now};
+    use super::{apply_page_time, art_key, clock, fallback_name, page_time, wait_over, Loop, Now, STICKY};
+    use std::time::Duration;
+
+    #[test]
+    fn a_paused_session_is_let_go_after_a_while() {
+        assert!(!wait_over(false, Some(Duration::from_secs(1))));
+        assert!(wait_over(false, Some(STICKY)));
+        assert!(!wait_over(true, Some(STICKY)));
+        // Ya se soltó: no se repite en cada vuelta.
+        assert!(!wait_over(false, None));
+    }
 
     #[test]
     fn art_key_changes_with_the_image() {

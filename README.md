@@ -122,6 +122,7 @@ Las rutas se configuran en `%APPDATA%\RG Tools\ai.json`. Las que trae apuntan a 
 
 - **Timer resolution 0.5 ms** pide a Windows el temporizador más fino mientras RG Tools esté abierta. Gasta algo más de energía.
 - **Apply to games** extiende esa petición a todo el sistema. Desde Windows 10 2004 la resolución va por proceso, y sin esto los juegos no la notan. Escribe `GlobalTimerResolutionRequests` en el registro, pide permiso de administrador y necesita reiniciar Windows.
+- **CPU and RAM on the taskbar** pone junto al reloj el uso de CPU, el de RAM o los dos (**Off** por defecto). Lee cada 2 segundos, se esconde con algo a pantalla completa y, al pulsarlo, abre el Administrador de tareas. Con muchas ventanas abiertas, los iconos centrados de la barra pueden quedar debajo.
 
 ### Music
 
@@ -251,7 +252,7 @@ src-tauri/
 │  ├─ tray.rs            menú de la bandeja (iconos en menu_icons.rs)
 │  ├─ panel.rs           ventana de ajustes
 │  ├─ settings.rs        settings.json, colores y carpetas de la app
-│  ├─ overlay.rs         widget y aviso de Bloq Mayús
+│  ├─ overlay.rs         widget y aviso de Bloq Mayús (CPU y RAM en overlay/stats.rs)
 │  ├─ audio.rs           captura de audio y FFT
 │  ├─ bars.rs, waves.rs, swell.rs   dibujo de las barras y las olas
 │  ├─ media.rs, art.rs   lo que suena en Windows y las carátulas

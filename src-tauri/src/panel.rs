@@ -2278,7 +2278,9 @@ impl Ui {
     unsafe fn swatch(&self, a: Accent, cx: f32, cy: f32, k: f32) {
         let c = rgb(a.rgb());
         let r = 4.5 + k;
-        self.glow(cx, cy, 11.0 + 2.0 * k, a.rgb(), 0.55 + 0.25 * k);
+        // La nota tiene huecos: con el halo de un círculo se vería una mancha.
+        let soft = if a == Accent::Song { 0.5 } else { 1.0 };
+        self.glow(cx, cy, 11.0 + 2.0 * k, a.rgb(), (0.55 + 0.25 * k) * soft);
         if a == Accent::Windows {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 let (x, y) = (cx + dx * (r / 2.0 + 0.4), cy + dy * (r / 2.0 + 0.4));
@@ -2286,8 +2288,18 @@ impl Ui {
                 self.rt.FillRectangle(&rect(x - h, y - h, x + h, y + h), self.color(c));
             }
         } else if a == Accent::Song {
-            let side = 2.0 * r + 3.0;
-            self.icon_at(IC_MUSIC, cx - side / 2.0, cy - side / 2.0, side, c);
+            // Dos corcheas macizas, del tamaño de los círculos: el icono de
+            // línea (`IC_MUSIC`) no se lee tan pequeño. Un pelo más arriba y
+            // sin crecer al elegirla, para no tocar la raya del carro.
+            let (x, y) = (cx.round(), cy.round() - 1.0);
+            let b = self.color(c);
+            let bar = |l: f32, t: f32, r: f32, bt: f32| rect(x + l, y + t, x + r, y + bt);
+            self.rt.FillRectangle(&bar(-2.5, -5.0, 4.5, -3.0), b);
+            for stem in [-2.5, 3.2] {
+                self.rt.FillRectangle(&bar(stem, -4.0, stem + 1.3, 3.2), b);
+                let head = D2D1_ELLIPSE { point: pt(x + stem - 0.6, y + 3.2), radiusX: 1.9, radiusY: 1.6 };
+                self.rt.FillEllipse(&raw const head, b);
+            }
         } else {
             self.rt.FillEllipse(&circle(cx, cy, r), self.color(c));
         }

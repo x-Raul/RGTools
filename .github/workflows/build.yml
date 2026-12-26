@@ -55,13 +55,13 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run build
-      - name: Actualizar desde la 4.1.4 (cambio de carpeta)
+      - name: Actualizar desde las versiones que se llamaban MusicRG
         shell: pwsh
         timeout-minutes: 8
         run: ./scripts/test-upgrade.ps1 -Installer (Get-Item src-tauri/target/release/bundle/nsis/*-setup.exe).FullName
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: MusicRG-windows
+          name: RG-Tools-windows
           if-no-files-found: error
           path: |
             src-tauri/target/release/musicrg.exe
@@ -110,9 +110,12 @@ jobs:
           $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $exe = Get-Item src-tauri/target/release/bundle/nsis/*-setup.exe
           $sig = (Get-Content "$($exe.FullName).sig" -Raw).Trim()
-          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$($exe.Name)"
+          # Sin espacios: GitHub los cambia por puntos y la URL no valdría.
+          $name = $exe.Name -replace ' ', '-'
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$name"
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item $exe.FullName, "$($exe.FullName).sig" dist
+          Copy-Item $exe.FullName "dist/$name"
+          Copy-Item "$($exe.FullName).sig" "dist/$name.sig"
           [ordered]@{
             version   = $ver
             notes     = "RG Tools v$ver"

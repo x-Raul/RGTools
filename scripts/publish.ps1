@@ -1,4 +1,4 @@
-# Compila el instalador firmado de MusicRG y deja todo lo de un release en
+# Compila el instalador firmado de RG Tools y deja todo lo de un release en
 # publish/v<versión>/: el instalador, su firma (.sig) y latest.json.
 #
 # Es lo mismo que hace el workflow de GitHub con una etiqueta v*, pero en
@@ -48,17 +48,20 @@ try {
 }
 
 # --- recoger el release -----------------------------------------------------
-$exe = Get-Item (Join-Path $tauri "target\release\bundle\nsis\MusicRG_${ver}_*-setup.exe")
+$exe = Get-Item (Join-Path $tauri "target\release\bundle\nsis\RG Tools_${ver}_*-setup.exe")
 $sigFile = "$($exe.FullName).sig"
 if (-not (Test-Path $sigFile)) { throw "No se generó la firma $sigFile." }
 
 $out = Join-Path $root "publish\v$ver"
 New-Item -ItemType Directory -Force $out | Out-Null
-Copy-Item $exe.FullName, $sigFile $out -Force
+# Sin espacios: GitHub los cambia por puntos y la URL no valdría.
+$name = $exe.Name -replace " ", "-"
+Copy-Item $exe.FullName (Join-Path $out $name) -Force
+Copy-Item $sigFile (Join-Path $out "$name.sig") -Force
 
 # latest.json: lo que consulta la app instalada. La URL apunta al release de
 # GitHub con la etiqueta v<versión>, como el que crea el workflow.
-$url = "https://github.com/x-Raul/RGTools/releases/download/v$ver/$($exe.Name)"
+$url = "https://github.com/x-Raul/RGTools/releases/download/v$ver/$name"
 [ordered]@{
     version   = $ver
     notes     = "RG Tools v$ver"

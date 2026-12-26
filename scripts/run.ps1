@@ -1,4 +1,4 @@
-﻿# Arranca MusicRG desde el código para probarlo.
+﻿# Arranca RG Tools desde el código para probarlo.
 #
 # Por defecto en modo desarrollo (cargo tauri dev): compila en debug, abre la
 # app y la recompila y reinicia sola cada vez que guardas algo en src-tauri.
@@ -29,7 +29,7 @@ if ($LASTEXITCODE -ne 0) {
 # Si ya hay una copia abierta, el icono de bandeja y los atajos chocan.
 $running = Get-Process musicrg -ErrorAction SilentlyContinue
 if ($running) {
-    Write-Host "Cerrando la copia de MusicRG que ya estaba abierta..."
+    Write-Host "Cerrando la copia de RG Tools que ya estaba abierta..."
     $running | Stop-Process -Force
     # Espera a que suelte el candado de instancia única; si no, la nueva copia
     # cree que ya hay una abierta y se cierra nada más arrancar.

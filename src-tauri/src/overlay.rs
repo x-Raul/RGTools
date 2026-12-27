@@ -15,6 +15,7 @@
 //! hilo `rg-overlay` (COM iniciado allí), con los handles y objetos COM que
 //! posee `State`, que viven tanto como el bucle de mensajes.
 
+mod dock;
 mod stats;
 
 use std::cell::RefCell;
@@ -1031,6 +1032,13 @@ unsafe fn taskbar() -> Option<Taskbar> {
     Some(Taskbar { hwnd, rect, work: mi.rcWork, scale })
 }
 
+/// Dónde empieza el sitio libre de la izquierda, con los iconos centrados. Si
+/// el botón de Widgets (el tiempo) está activado, se deja su sitio.
+fn left_offset() -> f32 {
+    let widgets = reg_dword(ADVANCED, w!("TaskbarDa")) != Some(0);
+    crate::settings::widget_offset().unwrap_or(if widgets { 168.0 } else { 6.0 })
+}
+
 /// Borde izquierdo del área de notificación.
 unsafe fn tray_left(tb: &Taskbar) -> i32 {
     FindWindowExW(Some(tb.hwnd), None, w!("TrayNotifyWnd"), None)
@@ -1520,11 +1528,8 @@ impl Widget {
             // Iconos a la izquierda: el widget va junto al área de notificación.
             tray_left(&tb) - w - (8.0 * s) as i32
         } else {
-            // Iconos centrados: hueco libre a la izquierda. Si el botón de
-            // Widgets (el tiempo) está activado, se deja su sitio.
-            let widgets = reg_dword(ADVANCED, w!("TaskbarDa")) != Some(0);
-            let offset = crate::settings::widget_offset().unwrap_or(if widgets { 168.0 } else { 6.0 });
-            tb.rect.left + (offset * s) as i32
+            // Iconos centrados: hueco libre a la izquierda.
+            tb.rect.left + (left_offset() * s) as i32
         };
         changed |= (w, h) != (self.surf.w, self.surf.h) || (x, tb.rect.top) != self.pos;
         self.surf.resize(w, h);

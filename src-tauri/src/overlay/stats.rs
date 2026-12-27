@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows_numerics::Vector2;
 
-use super::{fullscreen_busy, raise, reg_dword, rgba, rrect, taskbar, text_width, tray_left, with_state, ADVANCED};
+use super::dock::{self, WM_DOCK};
+use super::{fullscreen_busy, left_offset, raise, reg_dword, rgba, rrect, taskbar, text_width, tray_left, with_state, ADVANCED};
 use super::{Gfx, Surface, Theme};
 use crate::search::fixed_drives;
 use crate::settings::Meters;
@@ -182,15 +183,35 @@ impl Shown {
         })
     }
 
-    /// Ancho de la ventana a escala 100 %.
-    fn width(self) -> f32 {
-        self.pills().last().map_or(0.0, |(_, x, w)| x + w)
+    /// Coloca las pastillas en los dos huecos, dados como (inicio, fin) en la
+    /// barra. Las de la izquierda, pegadas a su inicio; las de la derecha, a su
+    /// fin.
+    fn dock(self, left: (f32, f32), right: (f32, f32)) -> Spots {
+        let mut all: Spots = self.pills().collect();
+        let widths: Vec<f32> = all.iter().map(|p| p.2).collect();
+        let (l, r) = dock::split(&widths, GAP, left.1 - left.0, right.1 - right.0);
+        all.drain(l..widths.len() - r);
+        let mut x = left.0;
+        for p in &mut all[..l] {
+            p.1 = x;
+            x += p.2 + GAP;
+        }
+        let mut x = right.1;
+        for p in all[l..].iter_mut().rev() {
+            x -= p.2;
+            p.1 = x;
+            x -= GAP;
+        }
+        all
     }
+}
 
-    /// La pastilla bajo `x` (a escala 100 %).
-    fn at(self, x: f32) -> Option<Pill> {
-        self.pills().find(|(_, l, w)| (*l..l + w).contains(&x)).map(|p| p.0)
-    }
+/// Dónde va cada pastilla: (cuál, izquierda, ancho), a escala 100 %.
+type Spots = Vec<(Pill, f32, f32)>;
+
+/// La pastilla bajo `x`.
+fn at(spots: &[(Pill, f32, f32)], x: f32) -> Option<Pill> {
+    spots.iter().find(|(_, l, w)| (*l..l + w).contains(&x)).map(|p| p.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -264,7 +285,7 @@ fn animations() -> bool {
 /// Todo lo que decide qué se ve: si no cambia, no se repinta.
 #[derive(Clone, PartialEq, Debug)]
 struct Look {
-    shown: Shown,
+    spots: Spots,
     cpu: u32,
     /// Alturas de la gráfica en píxeles.
     spark: [u8; HISTORY],
@@ -280,6 +301,8 @@ struct Look {
 pub(super) struct Stats {
     surf: Surface,
     shown: Shown,
+    /// Las que se ven, desde el borde izquierdo de la ventana.
+    spots: Spots,
     scale: f32,
     pos: (i32, i32),
     owner: HWND,
@@ -322,6 +345,7 @@ impl Stats {
         Some(Self {
             surf: Surface::new(hwnd, gfx)?,
             shown: Shown::default(),
+            spots: Vec::new(),
             scale: 1.0,
             pos: (0, 0),
             owner: HWND::default(),
@@ -466,13 +490,32 @@ impl Stats {
         let Some(tb) = taskbar().filter(|_| !shown.none()) else { return self.hide() };
         let s = tb.scale;
         self.scale = s;
-        let w = (shown.width() * s).round() as i32;
-        self.surf.resize(w, tb.rect.bottom - tb.rect.top);
         // Con los iconos a la izquierda, el widget de música ya está junto al
         // área de notificación: se le deja su sitio entero, suene algo o no.
         let left_aligned = reg_dword(ADVANCED, w!("TaskbarAl")) == Some(0);
-        let taken = if left_aligned && widget { crate::mixer::W + MARGIN } else { 0.0 };
-        self.pos = (tray_left(&tb) - w - ((MARGIN + taken) * s) as i32, tb.rect.top);
+        let widget = if widget { crate::mixer::W + MARGIN } else { 0.0 };
+        let tray = tray_left(&tb);
+        // En la barra, a escala 100 %.
+        let along = |px: i32| (px - tb.rect.left) as f32 / s;
+        let end = along(tray) - MARGIN - if left_aligned { widget } else { 0.0 };
+        self.spots = match dock::icons(tb.hwnd, tray, self.surf.hwnd) {
+            Some((from, to)) => {
+                // Con los iconos a la izquierda, no hay hueco antes de ellos.
+                let start = if left_aligned { f32::MAX } else { left_offset() + widget };
+                shown.dock((start, along(from) - MARGIN), (along(to) + MARGIN, end))
+            }
+            // Aún no se sabe dónde están: el sitio de siempre.
+            None => shown.dock((0.0, 0.0), (f32::MIN, end)),
+        };
+        let Some((&first, &last)) = self.spots.first().zip(self.spots.last()) else { return self.hide() };
+        // Una sola ventana de la primera a la última. Entre las dos orillas es
+        // transparente del todo: se ve y se pulsa lo que hay debajo.
+        let x = (first.1 * s).round();
+        for p in &mut self.spots {
+            p.1 -= x / s;
+        }
+        self.surf.resize(((last.1 + last.2) * s - x).ceil() as i32, tb.rect.bottom - tb.rect.top);
+        self.pos = (tb.rect.left + x as i32, tb.rect.top);
         if self.owner != tb.hwnd {
             SetWindowLongPtrW(self.surf.hwnd, GWLP_HWNDPARENT, tb.hwnd.0 as isize);
             self.owner = tb.hwnd;
@@ -492,7 +535,7 @@ impl Stats {
         let (cpu, ram) = (self.shown.meters.cpu(), self.shown.meters.ram());
         let a = theme.accent;
         Look {
-            shown: self.visible(),
+            spots: self.spots.clone(),
             cpu: if cpu { percent(self.history[HISTORY - 1]) } else { 0 },
             spark: if cpu { self.history.map(|v| (v * SPARK_H * self.scale).round() as u8) } else { [0; HISTORY] },
             ram: if ram { self.ram } else { (0, 0) },
@@ -509,7 +552,7 @@ impl Stats {
         let rt = &self.surf.rt;
         rt.BeginDraw();
         rt.Clear(Some(&rgba(0, 0.0)));
-        for (pill, x, _) in self.visible().pills() {
+        for &(pill, x, _) in &self.spots {
             let x = x * self.scale;
             match pill {
                 Pill::Cpu => self.draw_cpu(gfx, theme, x),
@@ -718,6 +761,7 @@ impl Stats {
 
     unsafe fn on_msg(&mut self, gfx: &Gfx, theme: &Theme, widget: bool, m: u32, wp: WPARAM, lp: LPARAM) {
         match m {
+            WM_DOCK => self.refresh(gfx, theme, widget),
             WM_TIMER if wp.0 == T_SWEEP => self.sweep_frame(gfx, theme),
             WM_TIMER => self.sample(gfx, theme, widget),
             WM_POWERBROADCAST if wp.0 == PBT_POWERSETTINGCHANGE as usize && lp.0 != 0 => {
@@ -798,7 +842,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
             let x = super::mouse_xy(lp).0;
             let double = m == WM_LBUTTONUP && DOUBLE.swap(false, Ordering::Relaxed);
-            let pill = with_state(|s| s.stats.visible().at(x / s.stats.scale)).flatten();
+            let pill = with_state(|s| at(&s.stats.spots, x / s.stats.scale)).flatten();
             if pill == Some(Pill::Ram) {
                 match ram_click(m, double) {
                     RamClick::Menu => crate::dev_clean::menu(),
@@ -830,7 +874,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             open("taskmgr.exe".into());
             return LRESULT(0);
         }
-        WM_TIMER | WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+        WM_DOCK | WM_TIMER | WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
             with_state(|s| s.stats.on_msg(&s.gfx, &s.theme, s.widget_on, m, wp, lp));
         }
         _ => {}
@@ -894,21 +938,42 @@ mod tests {
             st.shown.others = true;
             assert!(st.visible().none());
             st.others = vec![91, 75];
-            assert_eq!(st.visible().at(1.0), Some(Pill::Others));
+            let spots: Spots = st.visible().pills().collect();
+            assert_eq!(at(&spots, 1.0), Some(Pill::Others));
         }
     }
 
     #[test]
     fn a_click_lands_on_the_pill_under_it() {
         let all = Shown { meters: Meters::Both, disk: true, others: true };
-        assert_eq!(all.at(5.0), Some(Pill::Cpu));
-        assert_eq!(all.at(CPU_W + 1.0), None);
-        assert_eq!(all.at(CPU_W + GAP + 1.0), Some(Pill::Ram));
-        assert_eq!(all.at(CPU_W + RAM_W + 2.0 * GAP + 1.0), Some(Pill::Others));
-        assert_eq!(all.at(all.width() - 1.0), Some(Pill::Disk));
+        let spots: Spots = all.pills().collect();
+        assert_eq!(at(&spots, 5.0), Some(Pill::Cpu));
+        assert_eq!(at(&spots, CPU_W + 1.0), None);
+        assert_eq!(at(&spots, CPU_W + GAP + 1.0), Some(Pill::Ram));
+        assert_eq!(at(&spots, CPU_W + RAM_W + 2.0 * GAP + 1.0), Some(Pill::Others));
+        assert_eq!(at(&spots, CPU_W + RAM_W + OTHERS_W + 3.0 * GAP + 1.0), Some(Pill::Disk));
         let only = Shown { meters: Meters::Off, disk: true, others: false };
-        assert!(!only.none() && only.at(1.0) == Some(Pill::Disk));
-        assert!((only.width() - DISK_W).abs() < 0.01 && Shown::default().none());
+        let spots: Spots = only.pills().collect();
+        assert!(!only.none() && at(&spots, 1.0) == Some(Pill::Disk));
+        assert!(spots.len() == 1 && Shown::default().none());
+    }
+
+    /// Con las medidas de una barra de verdad, llena: la CPU no cabe a la
+    /// derecha y pasa a la izquierda, tras el widget de música.
+    #[test]
+    fn pills_dock_on_both_sides_of_the_icons() {
+        let all = Shown { meters: Meters::Both, disk: true, others: true };
+        let (left, right) = ((358.0, 642.0), (1279.0, 1638.0));
+        let s = all.dock(left, right);
+        assert_eq!(s.iter().map(|p| p.0).collect::<Vec<_>>(), [Pill::Cpu, Pill::Ram, Pill::Others, Pill::Disk]);
+        assert!((s[0].1 - 358.0).abs() < 0.01);
+        assert!((s[3].1 + s[3].2 - 1638.0).abs() < 0.01);
+        // Nada encima de los iconos, ni una pastilla sobre otra.
+        assert!(s.iter().all(|p| p.1 + p.2 <= left.1 || p.1 >= right.0));
+        assert!(s.windows(2).all(|p| p[0].1 + p[0].2 + GAP <= p[1].1 + 0.01));
+        // Con pocos iconos, todas juntas a la derecha, como siempre.
+        let s = all.dock(left, (1000.0, 1638.0));
+        assert!((s[0].1 - (1638.0 - 446.0)).abs() < 0.01);
     }
 
     #[test]
@@ -985,6 +1050,7 @@ mod tests {
                     let ago = std::time::Duration::from_secs_f32(SWEEP * f32::from(pc) / 100.0);
                     let at = Instant::now().checked_sub(ago).unwrap();
                     st.sweep = Some(Sweep { at, from: (43, 137), read: true });
+                    st.spots = st.visible().pills().collect();
                     st.surf.resize(268, 96);
                     st.draw(&gfx, &theme);
                     let mut bmi = BITMAPINFO::default();
@@ -1025,8 +1091,14 @@ mod tests {
             unsafe { GetProcessTimes(GetCurrentProcess(), a, b, k, u) }.unwrap();
             f64::from(k.dwLowDateTime) / 1e7 + f64::from(u.dwLowDateTime) / 1e7
         };
-        let ov = crate::overlay::Overlay::spawn(false, false, false, |_| {});
+        // Con `RG_STATS_WIDGET`, también el widget de música, sonando.
+        let widget = std::env::var_os("RG_STATS_WIDGET").is_some();
+        let ov = crate::overlay::Overlay::spawn(widget, false, false, |_| {});
         ov.set_meters(Meters::Both, true, true);
+        if widget {
+            let (title, artist) = ("Song title".into(), "Artist".into());
+            ov.now_playing(crate::overlay::NowPlaying { playing: true, title, artist, dur: 200.0, ..Default::default() });
+        }
         std::thread::sleep(std::time::Duration::from_secs(3));
         let (t0, at) = (spent(), std::time::Instant::now());
         std::thread::sleep(std::time::Duration::from_secs(secs));

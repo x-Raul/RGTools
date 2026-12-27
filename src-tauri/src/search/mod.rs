@@ -10,6 +10,7 @@
 //! El plan para añadir IA local está en `docs/search-ai-plan.md`.
 
 mod engine;
+mod hotkey;
 mod index;
 mod thumbs;
 mod ui;

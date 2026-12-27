@@ -85,6 +85,11 @@ fn check(last: u32, now: u32, done_for: &mut Option<u32>) {
     }
 }
 
+/// ¿Lo que está delante ocupa toda la pantalla (juego, vídeo, presentación)?
+pub fn fullscreen() -> bool {
+    imp::fullscreen()
+}
+
 fn watch() {
     imp::run(CHECK, check);
 }

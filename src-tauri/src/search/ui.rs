@@ -55,6 +55,7 @@ use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use super::engine::Engine;
+use super::hotkey::Hotkey;
 use super::index::{media_prefix, Hit, Media};
 use super::thumbs::{self, Got, Kind, Lru};
 use super::voice;
@@ -70,7 +71,8 @@ const WM_QL_MOVE: u32 = WM_APP + 4;
 const WM_VOICE: u32 = WM_APP + 6;
 /// Cambiaron en los ajustes los minutos que sigue listo.
 const WM_AWAKE: u32 = WM_APP + 7;
-const HOTKEY_ID: i32 = 0x5247; // "RG"
+/// Cambió la ventana activa (ver `hotkey`).
+pub(super) const WM_FOREGROUND: u32 = WM_APP + 8;
 const T_CARET: usize = 1;
 const T_STATUS: usize = 2;
 const T_AI: usize = 3;
@@ -86,6 +88,8 @@ const T_QL: usize = 7;
 const T_VOICE: usize = 8;
 /// Duerme el índice y la IA tras un rato escondida.
 const T_SLEEP: usize = 9;
+/// Repasa si Ctrl+Espacio debe estar suelto (pantalla completa).
+pub(super) const T_HOTKEY: usize = 10;
 const PANEL_DELAY_MS: u32 = 120;
 const FREE_AFTER_MS: u32 = 120_000;
 const WIDEN_MS: f32 = 160.0;
@@ -208,11 +212,11 @@ fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 unsafe fn thread_main(engine: Arc<Engine>) {
     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
     let Some(hwnd) = create_window() else { return };
-    if RegisterHotKey(Some(hwnd), HOTKEY_ID, MOD_CONTROL | MOD_NOREPEAT, u32::from(VK_SPACE.0)).is_err() {
+    let Some(hotkey) = Hotkey::new(hwnd) else {
         crate::log::line("search: Ctrl+Space is taken by another app");
         let _ = DestroyWindow(hwnd);
         return;
-    }
+    };
     let slot: Slot = Arc::new(Mutex::new(None));
     let (tx, rx) = channel();
     {
@@ -227,13 +231,16 @@ unsafe fn thread_main(engine: Arc<Engine>) {
         let _ = std::thread::Builder::new().name("rg-search-ai".into()).spawn(move || ai_loop(&hub2, &engine, &rx, &slot2, &latest2, h));
         AiLink { hub, tx, slot, latest }
     });
-    let Some(ui) = Ui::new(hwnd, engine, tx, slot, ai_link) else {
+    let Some(ui) = Ui::new(hwnd, hotkey, engine, tx, slot, ai_link) else {
         let _ = DestroyWindow(hwnd);
         return;
     };
     UI.with(|u| *u.borrow_mut() = Some(ui));
     HWND_SEARCH.store(hwnd.0 as isize, Ordering::Release);
-    with_ui(|ui| ui.keep_ready());
+    with_ui(|ui| {
+        ui.keep_ready();
+        ui.hotkey.watch();
+    });
     #[cfg(debug_assertions)]
     if std::env::var_os("MUSICRG_SEARCH_DEMO").is_some() {
         with_ui(|ui| {
@@ -254,7 +261,7 @@ unsafe fn thread_main(engine: Arc<Engine>) {
     }
 }
 
-static HWND_SEARCH: AtomicIsize = AtomicIsize::new(0);
+pub(super) static HWND_SEARCH: AtomicIsize = AtomicIsize::new(0);
 
 /// Cambiaron los minutos en los ajustes: si la cuenta ya corre, se rehace.
 pub fn awake_changed() {
@@ -461,6 +468,7 @@ impl Fmts {
 #[allow(clippy::struct_excessive_bools)] // banderas de estado independientes de la ventana
 struct Ui {
     hwnd: HWND,
+    hotkey: Hotkey,
     engine: Arc<Engine>,
     tx: Sender<(u64, String)>,
     slot: Slot,
@@ -559,7 +567,7 @@ fn ai_hit(h: ai::AiHit) -> Hit {
 }
 
 impl Ui {
-    unsafe fn new(hwnd: HWND, engine: Arc<Engine>, tx: Sender<(u64, String)>, slot: Slot, ai: Option<AiLink>) -> Option<Self> {
+    unsafe fn new(hwnd: HWND, hotkey: Hotkey, engine: Arc<Engine>, tx: Sender<(u64, String)>, slot: Slot, ai: Option<AiLink>) -> Option<Self> {
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
         let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -574,6 +582,7 @@ impl Ui {
         let wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
         Some(Self {
             hwnd,
+            hotkey,
             engine,
             tx,
             slot,
@@ -1692,6 +1701,7 @@ impl Ui {
                     self.after_quick_look();
                 }
             }
+            T_HOTKEY => self.hotkey.recheck(),
             T_FREE => {
                 let _ = KillTimer(Some(self.hwnd), T_FREE);
                 if !self.visible() {
@@ -1730,18 +1740,21 @@ impl Ui {
         self.after_move(false);
     }
 
+    unsafe fn on_hotkey(&mut self) {
+        if self.visible() && GetForegroundWindow() == self.hwnd {
+            self.hide();
+        } else if self.hotkey.pressed() {
+            self.show();
+        }
+    }
+
     unsafe fn on_msg(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         if self.voice_key(m, wp, lp) {
             return Some(LRESULT(0));
         }
         match m {
-            WM_HOTKEY => {
-                if self.visible() && GetForegroundWindow() == self.hwnd {
-                    self.hide();
-                } else {
-                    self.show();
-                }
-            }
+            WM_HOTKEY => self.on_hotkey(),
+            WM_FOREGROUND => self.hotkey.foreground_changed(),
             WM_RESULTS => self.on_results(),
             WM_AI => self.on_ai(),
             WM_VOICE => self.on_voice(),

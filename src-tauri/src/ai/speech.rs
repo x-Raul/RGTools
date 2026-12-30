@@ -4,7 +4,7 @@
 //!
 //! Diseño: `docs/superpowers/specs/2026-12-21-voice-search-design.md`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -89,6 +89,8 @@ type Raw = (Vec<f32>, usize, u32);
 /// Una grabación en marcha. Soltarla sin `finish` la cancela y libera el micrófono.
 pub struct Recording {
     stop: Arc<AtomicBool>,
+    /// Volumen de lo último que se oyó (`f32::to_bits`, 0-1).
+    level: Arc<AtomicU32>,
     thread: Option<JoinHandle<Result<Raw, AiError>>>,
 }
 
@@ -97,14 +99,15 @@ pub struct Recording {
 pub fn record(max: Duration) -> Result<Recording, AiError> {
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = sync_channel(1);
-    let s = Arc::clone(&stop);
+    let level = Arc::new(AtomicU32::new(0));
+    let (s, l) = (Arc::clone(&stop), Arc::clone(&level));
     let thread = std::thread::Builder::new()
         .name("rg-voice-rec".into())
         // SAFETY: hilo nuevo y propio: `capture` inicia y cierra COM en él.
-        .spawn(move || unsafe { capture(&s, max, &ready_tx) })
+        .spawn(move || unsafe { capture(&s, &l, max, &ready_tx) })
         .map_err(|e| AiError(format!("thread: {e}")))?;
     match ready_rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(Ok(())) => Ok(Recording { stop, thread: Some(thread) }),
+        Ok(Ok(())) => Ok(Recording { stop, level, thread: Some(thread) }),
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(e)
@@ -117,6 +120,11 @@ pub fn record(max: Duration) -> Result<Recording, AiError> {
 }
 
 impl Recording {
+    /// Volumen de lo que se está oyendo (0-1), para la onda del buscador.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
     /// Para y devuelve lo grabado a 16 kHz mono.
     pub fn finish(mut self) -> Result<Vec<i16>, AiError> {
         self.stop.store(true, Ordering::Relaxed);
@@ -142,7 +150,12 @@ fn win(e: &windows::core::Error) -> AiError {
 
 /// # Safety
 /// En un hilo propio: inicia COM en él y lo cierra al salir.
-unsafe fn capture(stop: &AtomicBool, max: Duration, ready: &SyncSender<Result<(), AiError>>) -> Result<Raw, AiError> {
+unsafe fn capture(
+    stop: &AtomicBool,
+    level: &AtomicU32,
+    max: Duration,
+    ready: &SyncSender<Result<(), AiError>>,
+) -> Result<Raw, AiError> {
     if let Err(e) = CoInitializeEx(None, COINIT_MULTITHREADED).ok() {
         let _ = ready.send(Err(win(&e)));
         return Err(win(&e));
@@ -164,6 +177,7 @@ unsafe fn capture(stop: &AtomicBool, max: Duration, ready: &SyncSender<Result<()
         let t = Instant::now();
         while !stop.load(Ordering::Relaxed) && t.elapsed() < max {
             std::thread::sleep(Duration::from_millis(10));
+            let heard = samples.len();
             loop {
                 let n = cap.GetNextPacketSize().map_err(|e| win(&e))?;
                 if n == 0 {
@@ -182,6 +196,9 @@ unsafe fn capture(stop: &AtomicBool, max: Duration, ready: &SyncSender<Result<()
                     samples.extend(bytes.chunks_exact(sample.size()).map(|b| sample.read(b)));
                 }
                 cap.ReleaseBuffer(frames).map_err(|e| win(&e))?;
+            }
+            if samples.len() > heard {
+                level.store(crate::search::loudness(&samples[heard..]).to_bits(), Ordering::Relaxed);
             }
         }
         let _ = client.Stop();

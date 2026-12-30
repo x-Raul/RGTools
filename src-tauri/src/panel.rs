@@ -62,6 +62,8 @@ pub enum Key {
     DiskFree,
     /// Lo llenos que están los demás discos, en un círculo.
     OtherDisks,
+    /// La papelera, en el escritorio.
+    RecycleBin,
     KeepAwake,
     Autostart,
     /// Descargar el reproductor cuando no se usa.
@@ -71,6 +73,19 @@ pub enum Key {
     Global,
     /// IA local en el buscador.
     Ai,
+    /// Lo que suena en Apple Music, en el perfil de Discord.
+    Discord,
+    /// El notch, recogido y siempre a la vista.
+    Dock,
+    /// Avisos de Claude Code en el notch.
+    Claude,
+    /// Las descargas del navegador, en el notch.
+    Downloads,
+    /// Las pestañas del notch que se pueden quitar.
+    MusicTab,
+    CalendarTab,
+    /// El calendario de Google en el notch. Se enciende dando su dirección.
+    Calendar,
 }
 
 /// Lo que el usuario cambió.
@@ -81,6 +96,8 @@ pub enum Change {
     Player(Player),
     /// Dirección propia ya comprobada (`settings::clean_url`).
     CustomUrl(String),
+    /// Dirección de Google Calendar, ya comprobada; `None`, olvidarla.
+    Calendar(Option<String>),
     /// "Screen care": encendido y minutos sin actividad.
     ScreenCare(bool, u32),
     /// "Free memory when idle" (como en `FREE_OPTIONS`).
@@ -104,6 +121,8 @@ pub struct Values {
     pub prefs: Settings,
     pub autostart: bool,
     pub custom_url: String,
+    /// Hay un calendario de Google puesto (la dirección no se enseña).
+    pub calendar: bool,
     /// Minutos de "Screen care".
     pub screen_minutes: u32,
     /// Minutos que el buscador sigue listo tras cerrarlo.
@@ -305,6 +324,25 @@ const IC_ACCENT: &[Sh] = &[
     P(&[(8.0, 1.5), (4.0, 7.0), (3.5, 10.0), (5.0, 13.0), (8.0, 14.5), (11.0, 13.0), (12.5, 10.0), (12.0, 7.0), (8.0, 1.5)]),
     F(7.0, 9.0, 2.0, 2.0),
 ];
+/// Un cubo de basura con su tapa.
+const IC_TRASH: &[Sh] = &[
+    L(2.5, 4.5, 13.5, 4.5),
+    P(&[(6.0, 4.5), (6.0, 2.5), (10.0, 2.5), (10.0, 4.5)]),
+    P(&[(4.0, 4.5), (4.5, 14.5), (11.5, 14.5), (12.0, 4.5)]),
+    L(6.5, 7.0, 6.5, 12.0),
+    L(9.5, 7.0, 9.5, 12.0),
+];
+const IC_CALENDAR: &[Sh] = &[R(1.5, 3.5, 14.5, 14.5), L(1.5, 7.0, 14.5, 7.0), L(5.0, 1.5, 5.0, 4.5), L(11.0, 1.5, 11.0, 4.5), F(9.5, 9.5, 2.5, 2.5)];
+/// Un bocadillo de chat con dos ojos.
+const IC_CHAT: &[Sh] = &[
+    R(1.5, 2.5, 14.5, 11.0),
+    L(4.5, 11.0, 4.5, 14.0),
+    L(4.5, 14.0, 7.5, 11.0),
+    F(5.0, 6.0, 1.5, 1.5),
+    F(9.5, 6.0, 1.5, 1.5),
+];
+/// Pantalla con una muesca arriba.
+const IC_DOCK: &[Sh] = &[R(1.5, 2.5, 14.5, 13.5), F(5.0, 4.5, 6.0, 2.5)];
 const IC_MUSIC: &[Sh] = &[
     L(5.5, 2.5, 13.5, 2.5),
     L(5.5, 2.5, 5.5, 11.5),
@@ -370,6 +408,9 @@ const CHOICE: f32 = 82.0;
 const SEG_H: f32 = 26.0;
 /// Fila con el campo de la dirección propia.
 const FIELD: f32 = 56.0;
+/// La del calendario, sin nota debajo (va en el subtítulo de su interruptor):
+/// es la pestaña con más filas.
+const CAL_FIELD: f32 = FIELD_H + INSET;
 const FIELD_H: f32 = 28.0;
 /// Las pestañas, en el orden en que se pintan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -419,11 +460,15 @@ enum Item {
     Choice(Pick, &'static str, &'static [Sh]),
     /// Campo de texto para la dirección propia (solo con "Custom").
     UrlField,
+    /// Campo para la dirección de Google Calendar (solo si está encendido).
+    CalendarField,
     /// Discos del buscador: un segmento por disco fijo, varios a la vez.
     Drives(&'static str, &'static [Sh]),
     /// Pastillas de la barra de tareas: un segmento por cada una de `PILLS`,
     /// varias a la vez.
     Pills(&'static str, &'static [Sh]),
+    /// Las partes del notch: un segmento por cada una de `PARTS`.
+    Notch(&'static str, &'static [Sh]),
     /// Dónde se guardan los ajustes y la versión.
     Footer,
 }
@@ -452,6 +497,15 @@ enum Pick {
 
 /// Las pastillas, en el orden en que se eligen.
 const PILLS: [&str; 4] = ["CPU", "RAM", "Windows disk", "Other disks"];
+/// Lo que se puede poner o quitar del notch: que esté siempre, dos pestañas y
+/// dos avisos.
+const PARTS: [(&str, Key); 5] = [
+    ("Always on", Key::Dock),
+    ("Music", Key::MusicTab),
+    ("Calendar", Key::CalendarTab),
+    ("Downloads", Key::Downloads),
+    ("Claude", Key::Claude),
+];
 
 const PICKS: [Pick; 8] = [
     Pick::Timer,
@@ -491,6 +545,7 @@ const ITEMS: &[Item] = &[
     Item::Choice(Pick::Player, "Music service", IC_MUSIC),
     Item::UrlField,
     Item::Choice(Pick::FreeIdle, "Free memory when idle", IC_MEMORY),
+    Item::Toggle(Key::Discord, "Discord status", IC_CHAT),
     Item::Page(Tab::Widget),
     Item::Toggle(Key::Widget, "Taskbar widget", IC_WIDGET),
     Item::Choice(Pick::Style, "Widget style", IC_MUSIC),
@@ -498,9 +553,13 @@ const ITEMS: &[Item] = &[
     Item::Toggle(Key::SongBars, "Song colors on music bars", IC_MUSIC),
     Item::Toggle(Key::Others, "Show other apps", IC_OTHERS),
     Item::Toggle(Key::Flat, "Flat audio bars", IC_FLAT),
+    Item::Toggle(Key::RecycleBin, "Recycle Bin on the desktop", IC_TRASH),
     Item::Page(Tab::Search),
     Item::Toggle(Key::QuickLook, "Quick Look with Space in Explorer", IC_OTHERS),
     Item::Toggle(Key::Ai, "Local AI search", IC_AI),
+    Item::Toggle(Key::Calendar, "Google Calendar", IC_CALENDAR),
+    Item::CalendarField,
+    Item::Notch("Notch", IC_DOCK),
     Item::Choice(Pick::Awake, "Keep search ready", IC_TIMER),
     Item::Drives("Drives to search", IC_DRIVE),
     Item::Page(Tab::System),
@@ -515,7 +574,7 @@ const ITEMS: &[Item] = &[
 ];
 
 /// Cuántos interruptores hay (para las animaciones).
-const TOGGLES: usize = 11;
+const TOGGLES: usize = 14;
 
 /// Qué se está viendo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -523,6 +582,8 @@ struct View {
     tab: Tab,
     /// El servicio elegido es "Custom" (se ve el campo de la dirección).
     custom: bool,
+    /// "Google Calendar" encendido (se ve su campo).
+    calendar: bool,
 }
 
 /// Pestaña a la que pertenece el elemento `idx`; `None` si se ve en todas.
@@ -533,9 +594,18 @@ fn tab_of(idx: usize) -> Option<Tab> {
     ITEMS[..=idx].iter().rev().find_map(|it| if let Item::Page(t) = it { Some(*t) } else { None })
 }
 
+/// Si es un campo de texto, ¿está abierto?
+fn field_open(it: &Item, view: View) -> Option<bool> {
+    match it {
+        Item::UrlField => Some(view.custom),
+        Item::CalendarField => Some(view.calendar),
+        _ => None,
+    }
+}
+
 /// ¿Se ve el elemento `idx`?
 fn visible(idx: usize, view: View) -> bool {
-    if matches!(ITEMS[idx], Item::UrlField) && !view.custom {
+    if !field_open(&ITEMS[idx], view).unwrap_or(true) {
         return false;
     }
     tab_of(idx).is_none_or(|t| t == view.tab)
@@ -553,8 +623,9 @@ fn layout(view: View) -> (Vec<(f32, f32)>, f32) {
             Item::Page(_) => PAGE_GAP,
             Item::Toggle(..) => ROW,
             Item::Gauge => GAUGE,
-            Item::Choice(..) | Item::Drives(..) | Item::Pills(..) => CHOICE,
+            Item::Choice(..) | Item::Drives(..) | Item::Pills(..) | Item::Notch(..) => CHOICE,
             Item::UrlField => FIELD,
+            Item::CalendarField => CAL_FIELD,
             Item::Footer => FOOTER,
         };
         out.push((y, y + h));
@@ -591,14 +662,14 @@ fn tab_at(x: f32) -> Option<Tab> {
 
 /// ¿Se puede pulsar (pestañas, interruptor o selector)?
 fn interactive(idx: usize) -> bool {
-    matches!(ITEMS[idx], Item::Tabs | Item::Toggle(..) | Item::Choice(..) | Item::Drives(..) | Item::Pills(..))
+    matches!(ITEMS[idx], Item::Tabs | Item::Toggle(..) | Item::Choice(..) | Item::Drives(..) | Item::Pills(..) | Item::Notch(..))
 }
 
 /// ¿Va dentro de la placa de su página?
 fn in_plate(it: &Item) -> bool {
     matches!(
         it,
-        Item::Toggle(..) | Item::Gauge | Item::Choice(..) | Item::UrlField | Item::Drives(..) | Item::Pills(..)
+        Item::Toggle(..) | Item::Gauge | Item::Choice(..) | Item::UrlField | Item::CalendarField | Item::Drives(..) | Item::Pills(..) | Item::Notch(..)
     )
 }
 
@@ -616,6 +687,34 @@ fn seg_at(x: f32, n: usize) -> Option<usize> {
 
 /// Caja del campo de texto de una fila que empieza en `t`: justo debajo del
 /// selector de servicio y del mismo ancho.
+/// Campo de texto nativo de una línea, aún sin sitio.
+unsafe fn text_field(parent: HWND, text: &str, style: i32) -> Option<HWND> {
+    let edit = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        w!("EDIT"),
+        &HSTRING::from(text),
+        WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | (ES_AUTOHSCROLL | style) as u32),
+        0,
+        0,
+        1,
+        1,
+        Some(parent),
+        None,
+        GetModuleHandleW(None).ok().map(Into::into),
+        None,
+    )
+    .ok()?;
+    let _ = SendMessageW(edit, 0x00C5 /* EM_LIMITTEXT */, Some(WPARAM(2000)), None);
+    Some(edit)
+}
+
+/// Lo escrito en un campo nativo.
+unsafe fn edit_text(edit: HWND) -> String {
+    let mut buf = [0u16; 2048];
+    let n = GetWindowTextW(edit, &mut buf).max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
 fn field_box(t: f32) -> (f32, f32, f32, f32) {
     (PAD + INSET, t, RIGHT_X, t + FIELD_H)
 }
@@ -636,12 +735,25 @@ fn subtitle(key: Key, ui: &Ui) -> String {
         Key::SongBars => "Mixer, widget and player; the rest, your accent".into(),
         Key::DiskFree => "Free space on the Windows disk; click it to open it".into(),
         Key::OtherDisks => "A ring per disk, fuller as it fills; opens This PC".into(),
+        Key::RecycleBin => "Its size and an Empty button; drag it anywhere".into(),
         Key::Caps => "Shows when Caps Lock turns on or off".into(),
         // Screen care sigue apagando la pantalla aunque esto esté activo.
         Key::KeepAwake if ui.vals.prefs.screen_care => "No sleep; Screen care still turns the screen off".into(),
         Key::KeepAwake => "No sleep, the screen stays on".into(),
         Key::Autostart => "Only the widget and tray at sign-in".into(),
         Key::QuickLook => "Space previews the selected file, like on a Mac".into(),
+        Key::Discord if !crate::discord::ready() => "Not available yet: this build has no Discord app ID".into(),
+        Key::Discord => "Friends see the Apple Music song you're playing".into(),
+        Key::Calendar if ui.cal_error => "Not an iCal address: it ends in basic.ics".into(),
+        Key::Calendar if ui.view.calendar && ui.vals.calendar => "Connected. Paste another address to replace it".into(),
+        Key::Calendar if ui.view.calendar => "Paste the secret iCal address from its settings".into(),
+        Key::Calendar => "Your events in the notch, read only".into(),
+        Key::Dock => "A small pill at the top with your music; click it to open".into(),
+        Key::MusicTab => "Its tab: the player, with the lyrics".into(),
+        Key::CalendarTab => "Its tab: the month and your events".into(),
+        Key::Downloads => "A ring while your browser downloads, and when it's done".into(),
+        Key::Claude if !crate::search::claude::found() => "Claude Code isn't installed for this user".into(),
+        Key::Claude => "When a session finishes or needs you; stays on this PC".into(),
         Key::Ai => "Search by meaning with your local model (ai.json)".into(),
         Key::Global => {
             if ui.global_busy {
@@ -740,6 +852,9 @@ struct Ui {
     edit_brush: HBRUSH,
     /// La dirección escrita no vale (no es `https://`).
     url_error: bool,
+    /// Lo mismo para Google Calendar.
+    cal_edit: HWND,
+    cal_error: bool,
     /// Discos fijos (letras), para elegir en cuáles busca el buscador.
     drives: Vec<char>,
     /// Disco con el foco de teclado en esa fila (flechas y espacio).
@@ -788,8 +903,8 @@ unsafe fn thread_main(hooks: Hooks) {
                 // línea no avisa de Enter por sí solo).
                 if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
                     let applied = with_ui(|ui| {
-                        (msg.hwnd == ui.edit).then(|| {
-                            ui.apply_url();
+                        (msg.hwnd == ui.edit || msg.hwnd == ui.cal_edit).then(|| {
+                            if msg.hwnd == ui.edit { ui.apply_url() } else { ui.apply_calendar() }
                         })
                     });
                     if applied.flatten().is_some() {
@@ -907,24 +1022,11 @@ impl Ui {
         let round = stroke(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND)?;
         let fmts = Fmts::new(&dw)?;
         let vals = (hooks.read)();
-        let edit = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            &HSTRING::from(vals.custom_url.as_str()),
-            WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
-            0,
-            0,
-            1,
-            1,
-            Some(hwnd),
-            None,
-            GetModuleHandleW(None).ok().map(Into::into),
-            None,
-        )
-        .ok()?;
-        let _ = SendMessageW(edit, 0x00C5 /* EM_LIMITTEXT */, Some(WPARAM(2000)), None);
+        let edit = text_field(hwnd, &vals.custom_url, 0)?;
+        // Con puntos, como una contraseña: quien la tenga lee el calendario.
+        let cal_edit = text_field(hwnd, "", ES_PASSWORD)?;
         let edit_brush = CreateSolidBrush(COLORREF(colorref(FACE)));
-        let view = View { custom: vals.prefs.player == Player::Custom, ..View::default() };
+        let view = View { custom: vals.prefs.player == Player::Custom, calendar: vals.calendar, ..View::default() };
         let mut ui = Self {
             hwnd,
             hooks,
@@ -969,6 +1071,8 @@ impl Ui {
             edit_font: HFONT::default(),
             edit_brush,
             url_error: false,
+            cal_edit,
+            cal_error: false,
             drives: crate::search::drive_letters(),
             drive_cur: 0,
             pill_cur: 0,
@@ -1128,10 +1232,18 @@ impl Ui {
             Key::Caps => p.caps,
             Key::DiskFree => p.disk_free,
             Key::OtherDisks => p.other_disks,
+            Key::RecycleBin => p.recycle_bin,
             Key::KeepAwake => p.keep_awake,
             Key::Autostart => self.vals.autostart,
             Key::QuickLook => p.quicklook_explorer,
             Key::Ai => p.ai,
+            Key::Discord => p.discord,
+            Key::Dock => p.dock,
+            Key::Claude => p.claude,
+            Key::Downloads => p.downloads,
+            Key::MusicTab => p.music_tab,
+            Key::CalendarTab => p.calendar_tab,
+            Key::Calendar => self.view.calendar,
             Key::Global => self.global.wanted(),
         }
     }
@@ -1147,10 +1259,18 @@ impl Ui {
             Key::Caps => p.caps = on,
             Key::DiskFree => p.disk_free = on,
             Key::OtherDisks => p.other_disks = on,
+            Key::RecycleBin => p.recycle_bin = on,
             Key::KeepAwake => p.keep_awake = on,
             Key::Autostart => self.vals.autostart = on,
             Key::QuickLook => p.quicklook_explorer = on,
             Key::Ai => p.ai = on,
+            Key::Discord => p.discord = on,
+            Key::Dock => p.dock = on,
+            Key::Claude => p.claude = on,
+            Key::Downloads => p.downloads = on,
+            Key::MusicTab => p.music_tab = on,
+            Key::CalendarTab => p.calendar_tab = on,
+            Key::Calendar => self.view.calendar = on,
             Key::Global => {}
         }
     }
@@ -1207,15 +1327,19 @@ impl Ui {
                 };
                 return self.toggle_drive(i);
             }
-            Item::Pills(..) => {
+            Item::Pills(..) | Item::Notch(..) => {
                 let i = match x {
-                    Some(x) => match seg_at(x, PILLS.len()) {
+                    Some(x) => match seg_at(x, Self::segments(idx)) {
                         Some(i) => i,
                         None => return,
                     },
-                    None => self.pill_cur,
+                    None => self.pill_cur.min(Self::segments(idx) - 1),
                 };
-                return self.toggle_pill(i);
+                if matches!(ITEMS[idx], Item::Pills(..)) {
+                    return self.toggle_pill(i);
+                }
+                self.pill_cur = i;
+                return self.flip(PARTS[i].1);
             }
             Item::Choice(pick, ..) => {
                 let n = pick.labels().len();
@@ -1236,8 +1360,42 @@ impl Ui {
         }
         let on = !self.value(k);
         self.set_value(k, on);
-        (self.hooks.write)(Change::Toggle(k, on));
+        if k == Key::Calendar {
+            self.switch_calendar(on);
+        } else {
+            (self.hooks.write)(Change::Toggle(k, on));
+        }
         self.animate();
+    }
+
+    /// Encenderlo solo enseña el campo; apagarlo olvida la dirección.
+    unsafe fn switch_calendar(&mut self, on: bool) {
+        self.cal_error = false;
+        let _ = SetWindowTextW(self.cal_edit, w!(""));
+        if !on && self.vals.calendar {
+            (self.hooks.write)(Change::Calendar(None));
+            self.vals.calendar = false;
+        }
+        self.relayout();
+        if on {
+            let _ = SetFocus(Some(self.cal_edit));
+        }
+    }
+
+    /// Guarda la dirección del calendario y la quita de la vista.
+    unsafe fn apply_calendar(&mut self) {
+        let text = edit_text(self.cal_edit);
+        if text.trim().is_empty() || !self.view.calendar {
+            return;
+        }
+        let url = crate::search::gcal::clean(&text);
+        self.cal_error = url.is_none();
+        if url.is_some() {
+            (self.hooks.write)(Change::Calendar(url));
+            self.vals.calendar = true;
+            let _ = SetWindowTextW(self.cal_edit, w!(""));
+        }
+        self.invalidate();
     }
 
     /// Bit de un disco en `search_skip`.
@@ -1265,6 +1423,11 @@ impl Ui {
         self.animate();
     }
 
+    /// Cuántos segmentos tiene una fila de pastillas.
+    fn segments(idx: usize) -> usize {
+        if matches!(ITEMS[idx], Item::Notch(..)) { PARTS.len() } else { PILLS.len() }
+    }
+
     /// Cuáles de `PILLS` se enseñan.
     fn pills_on(&self) -> [bool; PILLS.len()] {
         let p = self.vals.prefs;
@@ -1285,6 +1448,11 @@ impl Ui {
             2 => Key::DiskFree,
             _ => Key::OtherDisks,
         };
+        self.flip(key);
+    }
+
+    /// Cambia un interruptor que va en un segmento, y lo guarda.
+    unsafe fn flip(&mut self, key: Key) {
         let on = !self.value(key);
         self.set_value(key, on);
         (self.hooks.write)(Change::Toggle(key, on));
@@ -1377,9 +1545,7 @@ impl Ui {
 
     /// Lee el campo de la dirección y, si vale y cambió, la aplica.
     unsafe fn apply_url(&mut self) {
-        let mut buf = [0u16; 2048];
-        let n = GetWindowTextW(self.edit, &mut buf).max(0) as usize;
-        let text = String::from_utf16_lossy(&buf[..n]);
+        let text = edit_text(self.edit);
         if text.trim().is_empty() {
             return;
         }
@@ -1417,7 +1583,9 @@ impl Ui {
             0,
             w!("Segoe UI"),
         );
-        let _ = SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        for edit in [self.edit, self.cal_edit] {
+            let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
         if !self.edit_font.is_invalid() {
             let _ = DeleteObject(self.edit_font.into());
         }
@@ -1426,10 +1594,19 @@ impl Ui {
 
     /// Coloca (o esconde) el campo de texto nativo sobre su fila.
     unsafe fn place_edit(&self) {
-        let Some(idx) = ITEMS.iter().position(|it| matches!(it, Item::UrlField)) else { return };
+        for (idx, it) in ITEMS.iter().enumerate() {
+            match it {
+                Item::UrlField => self.place_field(idx, self.edit),
+                Item::CalendarField => self.place_field(idx, self.cal_edit),
+                _ => {}
+            }
+        }
+    }
+
+    unsafe fn place_field(&self, idx: usize, edit: HWND) {
         // Mientras la página entra, escondido: no puede deslizarse con ella.
         if !visible(idx, self.view) || self.page < 1.0 {
-            let _ = ShowWindow(self.edit, SW_HIDE);
+            let _ = ShowWindow(edit, SW_HIDE);
             return;
         }
         let s = self.scale();
@@ -1437,8 +1614,8 @@ impl Ui {
         // El texto va dentro del marco que se dibuja, con su margen.
         let (x, y) = (((l + 8.0) * s).round() as i32, ((t + 6.0) * s).round() as i32);
         let (w, h) = (((r - l - 16.0) * s).round() as i32, ((b - t - 10.0) * s).round() as i32);
-        let _ = SetWindowPos(self.edit, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        let _ = ShowWindow(self.edit, SW_SHOW);
+        let _ = SetWindowPos(edit, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(edit, SW_SHOW);
     }
 
     /// El modo global pide UAC: se hace en otro hilo para no congelar la
@@ -1688,9 +1865,11 @@ impl Ui {
                 // El campo de la dirección perdió el foco: se aplica.
                 const EN_SETFOCUS: u32 = 0x0100;
                 const EN_KILLFOCUS: u32 = 0x0200;
-                if lp.0 == self.edit.0 as isize {
+                let ours = lp.0 == self.edit.0 as isize;
+                if ours || lp.0 == self.cal_edit.0 as isize {
                     match (wp.0 >> 16) as u32 {
-                        EN_KILLFOCUS => self.apply_url(),
+                        EN_KILLFOCUS if ours => self.apply_url(),
+                        EN_KILLFOCUS => self.apply_calendar(),
                         EN_SETFOCUS => self.invalidate(),
                         _ => {}
                     }
@@ -1789,10 +1968,10 @@ impl Ui {
                             if v == VK_LEFT.0 { self.drive_cur.saturating_sub(1) } else { (self.drive_cur + 1).min(n - 1) };
                         self.animate();
                     }
-                    v if (v == VK_LEFT.0 || v == VK_RIGHT.0) && matches!(ITEMS[self.focus], Item::Pills(..)) => {
+                    v if (v == VK_LEFT.0 || v == VK_RIGHT.0) && matches!(ITEMS[self.focus], Item::Pills(..) | Item::Notch(..)) => {
                         self.keyboard = true;
                         let cur = self.pill_cur;
-                        self.pill_cur = if v == VK_LEFT.0 { cur.saturating_sub(1) } else { (cur + 1).min(PILLS.len() - 1) };
+                        self.pill_cur = if v == VK_LEFT.0 { cur.saturating_sub(1) } else { (cur + 1).min(Self::segments(self.focus) - 1) };
                         self.animate();
                     }
                     v if v == VK_LEFT.0 || v == VK_RIGHT.0 => {
@@ -2234,11 +2413,13 @@ impl Ui {
                     self.divider(idx, t);
                     self.paint_drives(idx, title, icon, t, b);
                 }
+                Item::Notch(title, icon) => self.paint_parts(idx, title, icon, t, b),
                 Item::Pills(title, icon) => {
                     self.divider(idx, t);
                     self.paint_pills(idx, title, icon, t, b);
                 }
                 Item::UrlField => self.paint_field(t),
+                Item::CalendarField => self.paint_calendar_field(t),
                 Item::Gauge => self.paint_gauge(t, b),
             }
         }
@@ -2264,7 +2445,7 @@ impl Ui {
     /// Divisoria con la fila de encima de la misma placa: con `INSET` a cada
     /// lado, como el contenido.
     unsafe fn divider(&self, idx: usize, t: f32) {
-        if idx > 0 && in_plate(&ITEMS[idx - 1]) && !(self.view.custom && matches!(ITEMS[idx - 1], Item::UrlField)) {
+        if idx > 0 && in_plate(&ITEMS[idx - 1]) && field_open(&ITEMS[idx - 1], self.view) != Some(true) {
             self.line(pt(PAD + INSET, t + 0.5), pt(RIGHT_X, t + 0.5), 1.0, rgb(RULE));
         }
     }
@@ -2376,6 +2557,14 @@ impl Ui {
         };
         let lit = on.contains(&true);
         self.paint_multi(idx, (title, icon, &note, lit), (t, b), &PILLS.map(str::to_owned), &on, self.pill_cur);
+    }
+
+    unsafe fn paint_parts(&self, idx: usize, title: &str, icon: &[Sh], t: f32, b: f32) {
+        let on = PARTS.map(|(_, k)| self.value(k));
+        let over = seg_at(self.mouse_x, PARTS.len()).filter(|_| self.hover == Some(idx));
+        let note = over.map_or_else(|| "When it shows, its tabs and its alerts".into(), |i| subtitle(PARTS[i].1, self));
+        let names = PARTS.map(|(name, _)| name.to_owned());
+        self.paint_multi(idx, (title, icon, &note, on.contains(&true)), (t, b), &names, &on, self.pill_cur);
     }
 
     /// Discos del buscador: un segmento por disco.
@@ -2503,7 +2692,7 @@ impl Ui {
                 format!("Unload the player after {} min closed and silent", self.vals.free_minutes.unwrap_or(0))
             }
             (Pick::Style, 0) => "Audio bars in the accent color".into(),
-            (Pick::Style, 1) => "Five overlapping waves; Ctrl + wheel on the widget".into(),
+            (Pick::Style, 1) => "A comet trailing the sound; Ctrl + wheel on the widget".into(),
             (Pick::Accent, i) if self.vals.prefs.song_bars && Accent::ALL.get(i) != Some(&Accent::Song) => {
                 format!("{}, except on the music bars", pick.labels()[i])
             }
@@ -2542,6 +2731,16 @@ impl Ui {
         if self.vals.custom_url.is_empty() && !focused && GetWindowTextLengthW(self.edit) == 0 {
             self.text("https://", &self.fmts.sub, l + 9.0, ft + 6.0, r - l - 16.0, FAINT);
         }
+    }
+
+    unsafe fn paint_calendar_field(&self, t: f32) {
+        let (l, ft, r, fb) = field_box(t);
+        let edge = match () {
+            () if self.cal_error => ERROR,
+            () if GetFocus() == self.cal_edit => MID,
+            () => BEZEL,
+        };
+        self.slot(l, ft, r, fb, rgb(edge));
     }
 
     unsafe fn plate(&self, t: f32, b: f32) {
@@ -3068,15 +3267,15 @@ mod tests {
     #[test]
     fn each_tab_shows_only_its_page_and_fits() {
         for tab in TABS {
-            for custom in [false, true] {
-                let view = View { tab, custom };
+            for (custom, calendar) in [(false, false), (true, false), (false, true)] {
+                let view = View { tab, custom, calendar };
                 let (rows, h) = layout(view);
                 assert_eq!(rows.len(), ITEMS.len());
                 assert!(rows.windows(2).all(|w| w[0].1 <= w[1].0));
                 for (i, (t, b)) in rows.iter().enumerate() {
                     let mine = tab_of(i).is_none_or(|x| x == tab);
-                    let field = matches!(ITEMS[i], Item::UrlField);
-                    assert_eq!(visible(i, view), mine && (custom || !field), "elemento {i}");
+                    let open = super::field_open(&ITEMS[i], view).unwrap_or(true);
+                    assert_eq!(visible(i, view), mine && open, "elemento {i}");
                     assert_eq!(b - t > 0.5, visible(i, view), "elemento {i}");
                 }
                 assert!(h < 564.0, "{tab:?}: alto {h}");

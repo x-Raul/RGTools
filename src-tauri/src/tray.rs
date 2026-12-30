@@ -226,6 +226,14 @@ pub fn current(app: &AppHandle) -> Settings {
     app.try_state::<Prefs>().map_or_else(Settings::default, |p| *lock(&p.cur))
 }
 
+/// Lo que enseñan las ventanas de fuera de la app, según los ajustes.
+pub fn dress(overlay: &Overlay, prefs: Settings) {
+    overlay.set_flat(prefs.flat);
+    overlay.set_style(prefs.style);
+    overlay.set_meters(prefs.meters, prefs.disk_free, prefs.other_disks);
+    overlay.set_bin(prefs.recycle_bin);
+}
+
 /// Aplica unos ajustes nuevos, los guarda y los deja como vigentes. Se puede
 /// llamar desde cualquier hilo: nada de aquí espera al hilo principal.
 fn apply_settings(app: &AppHandle, prefs: Settings) {
@@ -243,20 +251,23 @@ fn apply_settings(app: &AppHandle, prefs: Settings) {
     overlay.set_caps(prefs.caps);
     overlay.set_others(prefs.others);
     app.state::<Header>().set_others(prefs.others);
-    overlay.set_flat(prefs.flat);
-    overlay.set_style(prefs.style);
-    overlay.set_meters(prefs.meters, prefs.disk_free, prefs.other_disks);
+    dress(&overlay, prefs);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.eval(format!("window.__rg&&window.__rg.setDynamic('{}')", prefs.style.key()));
     }
     awake::set(prefs.keep_awake);
     screen::set(prefs.screen_care, settings::screen_off_minutes());
     taskbar::set(prefs.taskbar);
+    crate::discord::set_enabled(prefs.discord);
     on_top::set(app, prefs.on_top);
     timer::set_mode(prefs.timer);
     crate::quicklook::explorer::set_enabled(prefs.quicklook_explorer);
     crate::ai::set_enabled(prefs.ai);
     crate::search::set_skip(prefs.search_skip);
+    crate::search::set_dock(prefs.dock);
+    crate::search::claude::set_enabled(prefs.claude);
+    crate::search::downloads::set_enabled(prefs.downloads);
+    crate::search::set_tabs(prefs.music_tab, prefs.calendar_tab);
     if let Some(dir) = &state.dir {
         settings::save(dir, prefs);
     }
@@ -285,6 +296,12 @@ pub fn set_style(app: &AppHandle, style: WidgetStyle) {
     panel::refresh();
 }
 
+/// Guarda dónde se ha dejado la papelera del escritorio. Desde cualquier hilo.
+pub fn save_bin_pos(app: &AppHandle, pos: (i32, i32)) {
+    let state = app.try_state::<Prefs>();
+    settings::set_bin_pos(state.as_ref().and_then(|p| p.dir.as_deref()), pos);
+}
+
 fn set_key(s: &mut Settings, key: Key, on: bool) {
     match key {
         Key::Widget => s.widget = on,
@@ -295,10 +312,17 @@ fn set_key(s: &mut Settings, key: Key, on: bool) {
         Key::Caps => s.caps = on,
         Key::DiskFree => s.disk_free = on,
         Key::OtherDisks => s.other_disks = on,
+        Key::RecycleBin => s.recycle_bin = on,
         Key::KeepAwake => s.keep_awake = on,
         Key::QuickLook => s.quicklook_explorer = on,
         Key::Ai => s.ai = on,
-        Key::Autostart | Key::Global => {}
+        Key::Discord => s.discord = on,
+        Key::Dock => s.dock = on,
+        Key::Claude => s.claude = on,
+        Key::Downloads => s.downloads = on,
+        Key::MusicTab => s.music_tab = on,
+        Key::CalendarTab => s.calendar_tab = on,
+        Key::Autostart | Key::Global | Key::Calendar => {}
     }
 }
 
@@ -315,6 +339,7 @@ pub fn open_settings(app: &AppHandle) {
                 prefs,
                 autostart: autostart::enabled(),
                 custom_url,
+                calendar: crate::search::gcal::connected(),
                 screen_minutes: settings::screen_off_minutes(),
                 search_minutes: settings::search_awake_minutes(),
                 free_minutes: settings::free_after_minutes(),
@@ -373,6 +398,7 @@ pub fn open_settings(app: &AppHandle) {
                     prefs.screen_care = on;
                     apply_settings(&writer, prefs);
                 }
+                Change::Calendar(url) => crate::search::gcal::save(url.as_deref()),
                 Change::CustomUrl(url) => {
                     if let Some(dir) = &state.dir {
                         settings::save_custom_url(dir, &url);

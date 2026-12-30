@@ -13,11 +13,12 @@ fn main() {
     tap_dll();
     // La página de Apple Music (remota) solo puede llamar a estos comandos;
     // el permiso se concede en capabilities/apple-music.json.
-    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
-        "now_playing",
-        "window_ctl",
-        "pins",
-    ])))
+    let commands = tauri_build::AppManifest::new().commands(&["now_playing", "window_ctl", "pins", "lyrics"]);
+    // El manifiesto de Tauri más `supportedOS`: sin él, Windows no deja que una
+    // ventana con transparencia vaya dentro de otra (los medidores, en la barra).
+    println!("cargo:rerun-if-changed=windows/app.manifest");
+    let windows = tauri_build::WindowsAttributes::new().app_manifest(include_str!("windows/app.manifest"));
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands).windows_attributes(windows))
     .expect("tauri-build");
 }
 

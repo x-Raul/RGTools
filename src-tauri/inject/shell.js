@@ -77,6 +77,53 @@
       return null;
     }
   };
+  // Siempre a 256 kbps, lo máximo de la web. MusicKit elige 64 si cree que la
+  // red va lenta, y lo puede cambiar solo. Vale desde la canción siguiente.
+  const HIGH = 256;
+  let tuned = null;
+  const keepHigh = () => {
+    const m = kit();
+    if (!m) return;
+    try {
+      if (m.bitrate !== HIGH) m.bitrate = HIGH;
+      if (tuned === m) return;
+      tuned = m;
+      m.addEventListener("playbackBitrateDidChange", keepHigh);
+    } catch (_) {}
+  };
+  for (const ev of ["musickitloaded", "musickitconfigured"]) document.addEventListener(ev, () => setTimeout(keepHigh, 0));
+
+  // La letra, de la misma API que usa la página y con la sesión del usuario.
+  // "1:02:03.5", "1:02.3" o "62.3" (con o sin "s") -> segundos.
+  const secs = (s) => (s || "").replace(/s$/, "").split(":").reduce((t, n) => t * 60 + (parseFloat(n) || 0), 0);
+  // TTML -> [[segundos, texto]...]; sin tiempos, todo a cero.
+  const readWords = (ttml) => {
+    const doc = new DOMParser().parseFromString(ttml, "text/xml");
+    return Array.from(doc.getElementsByTagNameNS("*", "p"), (p) => [secs(p.getAttribute("begin")), p.textContent || ""]);
+  };
+  const wordsOf = async (id) => {
+    const m = kit();
+    const r = await m.api.music(`/v1/catalog/${m.storefrontId}/songs/${id}/lyrics`);
+    const d = r && r.data && r.data.data && r.data.data[0];
+    return readWords((d && d.attributes && d.attributes.ttml) || "");
+  };
+  const wordsNow = async (title) => {
+    // Al cambiar de canción, Windows puede enterarse un poco antes que MusicKit.
+    for (let i = 0; i < 8; i++) {
+      const m = kit();
+      const it = m && m.nowPlayingItem;
+      const at = (it && it.attributes) || {};
+      if (it && (it.title || at.name) === title) {
+        const pp = at.playParams || {};
+        // En la biblioteca, el id del catálogo va aparte.
+        const id = pp.catalogId || pp.id || it.id;
+        return /^\d+$/.test(id) ? wordsOf(id) : [];
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    return [];
+  };
+
   // Lo que hay en "Destacar", en el orden de la barra lateral. Rust solo
   // recibe los nombres; al pulsar uno en la bandeja pide la posición.
   let pins = [];
@@ -108,6 +155,17 @@
       if (!m || !p) return;
       m.setQueue({ [p.kind]: p.id, startPlaying: true }).catch(() => {});
     },
+    // El notch pide la letra de lo que suena. Se contesta siempre, aunque sea
+    // con una lista vacía, para que no se quede esperando.
+    lyrics(turn, title) {
+      const answer = (lines) => {
+        try {
+          const ipc = window.__TAURI_INTERNALS__;
+          if (ipc) ipc.invoke("lyrics", { turn, lines }).catch(() => {});
+        } catch (_) {}
+      };
+      wordsNow(title).then(answer, () => answer([]));
+    },
     // Rust avisa cuando "Always on top" cambia desde la bandeja.
     setOnTop(on) {
       showOnTop(on);
@@ -123,7 +181,6 @@
       try {
         localStorage.setItem("rg-accent", `${c}|${BAKED_ACCENT}|${fromCover}|${music}|${glowOn}`);
       } catch (_) {}
-      wave.kick();
     },
     setDynamic(on) {
       setStyle(on);
@@ -275,6 +332,7 @@
     } catch (_) {}
   };
   const report = () => {
+    keepHigh();
     const m = kit();
     const it = m && m.nowPlayingItem;
     const at = (it && it.attributes) || {};
@@ -286,12 +344,15 @@
     if (tpl) art = tpl.replace("{w}", "96").replace("{h}", "96").replace("{f}", "jpg");
     else if (meta && meta.artwork && meta.artwork.length) art = meta.artwork[meta.artwork.length - 1].src;
     tint((it && it.artwork) || at.artwork);
-    wave.song(title);
-    wave.kick();
     // Posición y duración para la barra de progreso del widget.
     const pos = (m && m.currentPlaybackTime) || 0;
     const dur = (m && m.currentPlaybackDuration) || 0;
-    send({ playing: playing && !!title, title, artist, art, pos, dur });
+    // Para el estado de Discord: el álbum, la carátula en grande y el enlace.
+    const album = (it && it.albumName) || at.albumName || (meta && meta.album) || "";
+    const cover = tpl ? tpl.replace("{w}", "512").replace("{h}", "512").replace("{f}", "jpg") : art;
+    const id = at.playParams && at.playParams.catalogId;
+    const link = at.url || (id && m.storefrontId ? `https://music.apple.com/${m.storefrontId}/song/${id}` : "");
+    send({ playing: playing && !!title, title, artist, art, pos, dur, album, cover, link });
   };
 
   // Color dinámico de la barra del reproductor (la píldora de abajo), como el
@@ -325,7 +386,6 @@
     lastTint = key;
     if (!list.length) {
       root.classList.remove("rg-art");
-      wave.colors([]);
       return;
     }
     // Fondo: el color de fondo de la carátula, oscurecido para que el texto
@@ -333,86 +393,13 @@
     const bg = { ...list[0] };
     bg.l = Math.min(bg.l, 0.2);
     bg.s = Math.min(bg.s, 0.65);
-    // El más vivo de los cinco da el tono de las olas grises.
-    const vivid = list.reduce((a, b) => (b.c > a.c ? b : a));
     const st = root.style;
     st.setProperty("--rg-art-bg", css(bg));
-    // Cinco colores para las olas: los de Apple, vivos y claros para que se
-    // vean sobre el fondo oscuro; los grises, color crema. El último (el más
-    // claro) es la cuña de debajo.
-    const waves = list
-      .map((c) =>
-        c.c > 0.08
-          ? { ...c, s: Math.max(c.s, 0.5), l: Math.min(Math.max(c.l, 0.55), 0.78) }
-          : { h: vivid.h, s: 0.45, l: 0.86, c: 0 },
-      )
-      .sort((a, b) => a.l - b.l);
-    while (waves.length < 5) waves.push({ ...waves[waves.length - 1], h: (waves[waves.length - 1].h + 35) % 360 });
-    wave.colors(waves.map(css));
     root.classList.add("rg-art");
-    wave.kick();
-    // Los colores de Apple a veces son solo grises; los de verdad se sacan de
-    // los píxeles de la carátula (como hace One UI) y sustituyen a estos.
-    if (artwork.url) sample(artwork.url, key);
-  };
-
-  // Lee la carátula en pequeño (32 px) y saca hasta cinco tonos vivos:
-  // histograma de tonos pesado por lo vivo que es cada píxel.
-  const sample = async (tpl, key) => {
-    try {
-      const url = tpl.replace("{w}", "32").replace("{h}", "32").replace("{f}", "jpg");
-      const res = await fetch(url, { mode: "cors" });
-      const bmp = await createImageBitmap(await res.blob());
-      const c = new OffscreenCanvas(32, 32);
-      const g = c.getContext("2d");
-      g.drawImage(bmp, 0, 0, 32, 32);
-      const d = g.getImageData(0, 0, 32, 32).data;
-      if (key !== lastTint) return; // ya cambió de canción
-      const BINS = 24;
-      const acc = Array.from({ length: BINS }, () => [0, 0, 0, 0]);
-      let light = [0, 0, 0, 0];
-      for (let i = 0; i < d.length; i += 4) {
-        const r = d[i] / 255, gg = d[i + 1] / 255, b = d[i + 2] / 255;
-        const max = Math.max(r, gg, b), min = Math.min(r, gg, b), dd = max - min;
-        const sat = max ? dd / max : 0;
-        if (max > 0.75 && sat < 0.25) light = [light[0] + 1, light[1] + r, light[2] + gg, light[3] + b];
-        if (max < 0.18 || sat < 0.22) continue;
-        let hue = 0;
-        if (dd) hue = max === r ? ((gg - b) / dd) % 6 : max === gg ? (b - r) / dd + 2 : (r - gg) / dd + 4;
-        hue = (hue * 60 + 360) % 360;
-        const wgt = sat * sat * max;
-        const k = Math.min(BINS - 1, Math.floor((hue / 360) * BINS));
-        acc[k][0] += wgt;
-        acc[k][1] += r * wgt;
-        acc[k][2] += gg * wgt;
-        acc[k][3] += b * wgt;
-      }
-      const hex = (r, gg, b) =>
-        [r, gg, b].map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, "0")).join("");
-      const picked = [];
-      const order = acc.map((a, i) => i).sort((a, b) => acc[b][0] - acc[a][0]);
-      for (const i of order) {
-        if (acc[i][0] < 0.4 || picked.length >= 4) break;
-        if (picked.some((j) => Math.min(Math.abs(i - j), BINS - Math.abs(i - j)) < 2)) continue;
-        picked.push(i);
-      }
-      if (!picked.length) return; // gris de verdad: se quedan los de Apple
-      const tones = picked.map((i) => hsl(hex(acc[i][1] / acc[i][0], acc[i][2] / acc[i][0], acc[i][3] / acc[i][0])));
-      const cream = light[0] > 20 ? hsl(hex(light[1] / light[0], light[2] / light[0], light[3] / light[0])) : null;
-      const waves = tones.map((c) => ({ ...c, s: Math.max(c.s, 0.7), l: Math.min(Math.max(c.l, 0.52), 0.66) }));
-      while (waves.length < 4) {
-        const last = waves[waves.length - 1];
-        waves.push({ ...last, h: (last.h + 28) % 360, l: Math.min(0.8, last.l + 0.08) });
-      }
-      waves.push(cream ? { ...cream, l: Math.max(cream.l, 0.82) } : { ...waves[0], s: 0.5, l: 0.86 });
-      wave.colors(waves.map(css));
-      wave.kick();
-    } catch (_) {}
   };
 
   // Estilo del widget, que sigue también esta barra: "classic" (la de
-  // antes), "dynamic" (colores de la carátula + olas) o "v2" (Pro: olas
-  // rellenas con crestas blancas). Rust pone el valor de los ajustes en __RG_DYNAMIC__
+  // antes), "dynamic" o "v2" (los dos, con los colores de la carátula). Rust pone el valor de los ajustes en __RG_DYNAMIC__
   // al crear la ventana y avisa con __rg.setDynamic al cambiarlo. Se guarda
   // aquí para las recargas junto al valor de Rust sobre el que se puso: si
   // Rust trae otro distinto, el suyo es más nuevo y gana.
@@ -439,330 +426,9 @@
       localStorage.setItem("rg-style", `${style}|${norm(BAKED)}`);
     } catch (_) {}
     markDynamic();
-    wave.kick();
   };
   markDynamic();
   document.addEventListener("DOMContentLoaded", markDynamic);
-
-  // Barra de progreso ondulada, como el reproductor de One UI 9: sobre lo ya
-  // escuchado hay cinco "olas" translúcidas, cada una de un color de la
-  // carátula, que suben, bajan y se mueven por separado, encima de una cuña
-  // que engorda hacia el círculo. Se dibuja en un <canvas> encima de la barra
-  // de Apple (que se queda debajo, invisible, para arrastrar y saltar).
-  // Solo hay animación sonando y con la ventana a la vista; sin foco, las
-  // olas se congelan y solo avanza el progreso, dos veces por segundo.
-  const wave = (() => {
-    const MAX_H = 13; // alto máximo de las olas sobre la línea (px)
-    const LAYERS = 5;
-    let cv = null;
-    let ctx = null;
-    let timer = 0;
-    let raf = 0;
-    let amp = 0; // 0 = línea plana, 1 = olas enteras
-    let lastT = 0;
-    let busyUntil = 0; // sigue pintando un rato tras un cambio (fundidos)
-    let colors = []; // colores de las olas (de la carátula); vacío = acento
-    let rnd = 1;
-    let lastSong = null;
-    const random = () => {
-      rnd = (rnd * 16807) % 2147483647;
-      return rnd / 2147483647;
-    };
-    // Cada ola: dos senos lentos a lo largo de lo escuchado (f, ciclos; p,
-    // fase; v, cuánto corre la fase por segundo) y un alto que respira
-    // despacio. Cambian de forma sin saltos, como en One UI.
-    const HEIGHT = [1, 0.86, 0.74, 0.62, 0.5];
-    const layers = HEIGHT.map((h) => ({ f: [1, 2], p: [0, 0], v: [0.6, -0.4], h, b: 0, bv: 0.8 }));
-    const reseed = () => {
-      layers.forEach((l, i) => {
-        const sign = i % 2 ? -1 : 1;
-        l.f = [1.2 + 1.2 * random(), 2.8 + 1.8 * random()];
-        l.p = [Math.PI * 2 * random(), Math.PI * 2 * random()];
-        l.v = [sign * (1.6 + 1.6 * random()), -sign * (1.0 + 1.2 * random())];
-        l.b = Math.PI * 2 * random();
-        l.bv = 2.5 + 3 * random();
-      });
-    };
-    reseed();
-    // Estilo Pro: las mismas olas rellenas del widget y del mezclador
-    // (`swell.rs`): detrás, altas, del color de la canción y grises; delante,
-    // blancas, más bajas y más lentas. [blanco, alfa, alto, suelo, separación,
-    // velocidad, inicio].
-    let swellT = 0;
-    const SWELL = [
-      [1, 0.3, 0.95, 0, 0.58, 0.33, 0],
-      [0, 0.88, 1, 0, 0.62, 0.33, 0.55],
-      [0.75, 0.38, 0.72, 0, 0.47, 0.29, 0.35],
-      [1, 0.35, 0.62, 0, 0.4, 0.26, 0.8],
-      [0.94, 0.95, 0.56, 0.22, 0.29, 0.2, 0.1],
-    ];
-    const swellAt = ([, , height, floor, gap, speed, start], u, span) => {
-      const run = (start + (swellT * speed) / gap) % 5;
-      const x = u / Math.max(gap, 26 / Math.max(1, span)) - run;
-      const crest = Math.pow(0.5 + 0.5 * Math.cos(Math.PI * 2 * x), 1.35);
-      const vary = 0.86 + 0.14 * Math.sin(Math.PI * 2 * x * 0.4 + gap * 20);
-      const env = Math.pow(Math.max(0, Math.sin(Math.PI * Math.pow(u, 0.9))), 1.15);
-      return Math.min(MAX_H, span * 0.16) * height * (floor + (1 - floor) * crest * vary) * 0.85 * env;
-    };
-    const at = (l, u) =>
-      (0.5 + 0.5 * Math.sin(Math.PI * 2 * l.f[0] * u + l.p[0])) * (0.65 + 0.35 * Math.sin(Math.PI * 2 * l.f[1] * u + l.p[1]));
-
-    const progress = () => {
-      const host = document.querySelector("amp-playback-controls-progress");
-      const input = host && host.shadowRoot && host.shadowRoot.querySelector("input[type=range]");
-      if (input && +input.max > 0) return Math.min(1, Math.max(0, +input.value / +input.max));
-      const m = kit();
-      if (m && m.currentPlaybackDuration > 0) return Math.min(1, m.currentPlaybackTime / m.currentPlaybackDuration);
-      return 0;
-    };
-    // El <canvas> vive dentro de la barra de Apple; si la página la vuelve a
-    // crear (cambio de canción, de vista), se engancha a la nueva.
-    const attach = () => {
-      const host = document.querySelector(".player-lcd__progress");
-      if (!host) return false;
-      if (cv && cv.parentNode === host) return true;
-      if (cv) cv.remove();
-      cv = document.createElement("canvas");
-      cv.className = "rg-wave";
-      cv.setAttribute("aria-hidden", "true");
-      host.appendChild(cv);
-      ctx = cv.getContext("2d");
-      return !!ctx;
-    };
-    const accent = () => {
-      const s = getComputedStyle(document.documentElement);
-      return s.getPropertyValue("--rg-music").trim() || s.getPropertyValue("--rg-accent").trim() || "#ff4d6d";
-    };
-    const smooth = (a, b, x) => {
-      const k = Math.min(1, Math.max(0, (x - a) / (b - a)));
-      return k * k * (3 - 2 * k);
-    };
-
-    // Mezcla dos colores CSS (#rrggbb o rgb()) con k de 0 a 1.
-    // Cualquier color CSS (hsl(), nombres...) pasa por el lienzo, que lo
-    // devuelve como #rrggbb o rgba().
-    const rgbOf = (c) => {
-      ctx.fillStyle = "#000";
-      ctx.fillStyle = c;
-      const m = /^#([0-9a-f]{6})$/i.exec(String(ctx.fillStyle).trim());
-      if (m) return [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16));
-      const n = String(ctx.fillStyle).match(/[\d.]+/g);
-      return n ? n.slice(0, 3).map(Number) : [255, 77, 109];
-    };
-    const mixed = (a, b, k, alpha = 1) => {
-      const p = rgbOf(a);
-      const q = rgbOf(b);
-      const c = p.map((v, i) => Math.round(v + (q[i] - v) * k));
-      return `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
-    };
-
-    // Halo del acento, como el del widget y el mezclador.
-    const glow = (c) => {
-      if (!glowOn) c = "transparent";
-      ctx.shadowColor = c;
-      ctx.shadowBlur = c === "transparent" ? 0 : 8 * (devicePixelRatio || 1);
-    };
-
-    const drawSwell = (x0, x, base, pal) => {
-      const main = pal[0];
-      const w = cv.clientWidth;
-      const r = 4.2; // punto y aro caben justos bajo la línea
-      const line = 4;
-      ctx.lineCap = "round";
-      ctx.lineWidth = line;
-      // Lo que falta: igual de gruesa, tras un hueco.
-      const from = x + r + 3.5 + line / 2;
-      if (from < w - 1 - line / 2) {
-        ctx.strokeStyle = mixed(main, "#ffffff", 0.7, 0.42);
-        ctx.beginPath();
-        ctx.moveTo(from, base);
-        ctx.lineTo(w - 1 - line / 2, base);
-        ctx.stroke();
-      }
-      const span = x - x0;
-      if (amp > 0.01 && span > 4) {
-        const n = Math.ceil(span);
-        for (const l of SWELL) {
-          ctx.beginPath();
-          ctx.moveTo(x0, base);
-          for (let i = 0; i <= n; i++) {
-            const u = i / n;
-            ctx.lineTo(x0 + span * u, base - line * 0.4 * Math.min(1, (u * span) / line) - amp * swellAt(l, u, span));
-          }
-          ctx.lineTo(x, base);
-          ctx.closePath();
-          ctx.fillStyle = mixed(main, "#ffffff", l[0], l[1]);
-          ctx.fill();
-        }
-      }
-      glow(main);
-      ctx.strokeStyle = main;
-      ctx.lineWidth = line;
-      ctx.beginPath();
-      ctx.moveTo(x0 + line / 2, base);
-      ctx.lineTo(Math.max(x, x0 + line / 2), base);
-      ctx.stroke();
-      glow("transparent"); // el punto, sin halo
-      ctx.beginPath();
-      ctx.arc(x, base, r, 0, Math.PI * 2);
-      ctx.fillStyle = main;
-      ctx.fill();
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = "#fff";
-      ctx.stroke();
-    };
-
-    const draw = () => {
-      const dpr = devicePixelRatio || 1;
-      const w = cv.clientWidth;
-      const h = cv.clientHeight;
-      if (!w || !h) return;
-      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
-        cv.width = Math.round(w * dpr);
-        cv.height = Math.round(h * dpr);
-      }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
-      const base = h - 5; // la línea, a la altura de la barra de Apple
-      const r = 4.5; // radio del círculo
-      const x0 = 1;
-      const x = r + 2 + (w - 2 * r - 4) * progress();
-      const main = accent();
-      // El principal es siempre el acento, el mismo del widget y el mezclador.
-      const pal = fromCover && colors.length ? [main, ...colors.slice(1)] : [main, main, main, main, main];
-      ctx.lineCap = "round";
-
-      if (style === "v2") {
-        // Como el widget: el primer color de la carátula manda.
-        drawSwell(x0, x, base, pal);
-        return;
-      }
-
-      // Lo que falta: línea fina y apagada.
-      ctx.strokeStyle = "rgba(255,255,255,0.28)";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(x + r, base);
-      ctx.lineTo(w - 1, base);
-      ctx.stroke();
-
-      // Las olas: anchas, bajas y translúcidas, superpuestas, la más alta
-      // detrás, desde el principio de la barra; cada una se aclara hacia arriba.
-      const span = x - x0;
-      if (amp > 0.01 && span > 12) {
-        layers.forEach((l, i) => {
-          const hh = amp * l.h * (0.6 + 0.4 * Math.sin(l.b)) * MAX_H;
-          ctx.beginPath();
-          ctx.moveTo(x0, base);
-          for (let px = x0; ; px = Math.min(x, px + 1)) {
-            const u = (px - x0) / 120; // mismo tamaño de onda en toda la canción
-            const env = smooth(x0, x0 + 6, px) * (1 - smooth(x - 7, x, px));
-            ctx.lineTo(px, base - hh * at(l, u) * env);
-            if (px >= x) break;
-          }
-          ctx.closePath();
-          const g = ctx.createLinearGradient(0, base - hh, 0, base);
-          const c = pal[i % pal.length];
-          g.addColorStop(0, c);
-          g.addColorStop(1, c);
-          ctx.fillStyle = g;
-          // Más transparente arriba: se superpone una capa suave encima.
-          ctx.globalAlpha = 0.7;
-          ctx.fill();
-          ctx.save();
-          ctx.clip();
-          const fade = ctx.createLinearGradient(0, base - hh, 0, base);
-          fade.addColorStop(0, "rgba(0,0,0,0)");
-          fade.addColorStop(1, c);
-          ctx.globalAlpha = 0.3;
-          ctx.fillStyle = fade;
-          ctx.fillRect(x0, base - hh - 1, span + 1, hh + 2);
-          ctx.restore();
-        });
-        ctx.globalAlpha = 1;
-      }
-
-      // La base: gruesa desde el principio, del color principal.
-      glow(pal[0]);
-      ctx.fillStyle = pal[0];
-      ctx.beginPath();
-      ctx.moveTo(x0, base - 1.4);
-      ctx.lineTo(x, base - 2.2);
-      ctx.lineTo(x, base + 2.2);
-      ctx.lineTo(x0, base + 1.4);
-      ctx.closePath();
-      ctx.fill();
-
-      // El punto: del color principal con un anillo claro, sin halo.
-      glow("transparent");
-      ctx.beginPath();
-      ctx.arc(x, base, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = pal[0];
-      ctx.fill();
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = "rgba(255,255,255,0.95)";
-      ctx.stroke();
-    };
-
-    const frame = () => {
-      raf = 0;
-      timer = 0;
-      if (!dynamic || document.hidden) {
-        lastT = 0;
-        return;
-      }
-      if (!attach()) {
-        timer = setTimeout(frame, 1000); // la barra aún no existe
-        return;
-      }
-      const now = performance.now();
-      const dt = lastT ? Math.min(0.1, (now - lastT) / 1000) : 0;
-      lastT = now;
-      const idle = document.documentElement.classList.contains("rg-idle");
-      amp += ((playing ? 1 : 0) - amp) * Math.min(1, dt * 3);
-      if (!idle && playing) {
-        swellT += dt;
-        for (const l of layers) {
-          l.p[0] += l.v[0] * dt;
-          l.p[1] += l.v[1] * dt;
-          l.b += l.bv * dt;
-        }
-      }
-      draw();
-      const moving = playing || amp > 0.01 || now < busyUntil;
-      if (!moving) {
-        lastT = 0;
-        return;
-      }
-      // Sin foco: las olas quietas, solo el progreso, dos veces por segundo.
-      if (idle) timer = setTimeout(frame, 500);
-      else raf = requestAnimationFrame(frame);
-    };
-
-    return {
-      kick() {
-        busyUntil = performance.now() + 900;
-        if (raf || timer) return;
-        raf = requestAnimationFrame(frame);
-      },
-      song(title) {
-        // Solo al cambiar de canción: si no, las olas saltarían.
-        if (title === lastSong) return;
-        lastSong = title;
-        let h = 7;
-        for (const c of title) h = (h * 31 + c.charCodeAt(0)) % 100000;
-        rnd = h + 1;
-        reseed();
-      },
-      // Colores de la carátula para las olas (el último, para la cuña).
-      colors(list) {
-        colors = list;
-      },
-    };
-  })();
-  document.addEventListener("visibilitychange", () => wave.kick());
-  addEventListener("focus", () => wave.kick());
-  document.addEventListener("seeked", () => wave.kick(), true);
 
   // Apple Music usa varios elementos de audio (la canción y la siguiente
   // precargada): suena si CUALQUIERA de ellos suena, no el último que avisó.

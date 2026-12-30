@@ -90,6 +90,21 @@ pub fn fullscreen() -> bool {
     imp::fullscreen()
 }
 
+/// Clases de ventana de Windows que tapan el monitor entero sin ser un juego ni
+/// un vídeo: el escritorio, las barras, y lo que sale con Win+Tab y Alt+Tab.
+pub fn shell(class: &str) -> bool {
+    desktop(class) || switcher(class) || matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+pub fn desktop(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW")
+}
+
+/// Win+Tab, Alt+Tab y el paso de una ventana a otra.
+pub fn switcher(class: &str) -> bool {
+    matches!(class, "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "ForegroundStaging")
+}
+
 fn watch() {
     imp::run(CHECK, check);
 }
@@ -232,8 +247,7 @@ mod imp {
             let mut buf = [0u16; 64];
             let n = GetClassNameW(fg, &mut buf).max(0) as usize;
             let class = String::from_utf16_lossy(&buf[..n]);
-            // El escritorio también "tapa" el monitor entero.
-            if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            if super::shell(&class) {
                 return false;
             }
             let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);

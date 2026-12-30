@@ -15,9 +15,9 @@
 //! otros árboles de WebView2 (ver `is_own_session`).
 
 use std::cell::OnceCell;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::Foundation::TypedEventHandler;
@@ -133,6 +133,50 @@ pub fn page_seek(secs: f64) -> bool {
         eval(&format!("window.__rg&&window.__rg.seek({secs:.3})"));
     }
     true
+}
+
+/// Cada línea de la letra: cuándo empieza (s) y su texto.
+pub type Lines = Vec<(f32, String)>;
+
+/// La última respuesta de la página, con el número de su petición.
+static WORDS: Mutex<(u32, Lines)> = Mutex::new((0, Vec::new()));
+static WORDS_CAME: Condvar = Condvar::new();
+/// Lo que se espera a la página.
+const WORDS_WAIT: Duration = Duration::from_secs(8);
+
+/// La letra de `title` según la página del reproductor, si la tiene (Apple
+/// Music, con la sesión del usuario). Bloquea: solo desde un hilo propio.
+pub fn page_lyrics(title: &str) -> Option<Lines> {
+    static TURN: AtomicU32 = AtomicU32::new(0);
+    let eval = PAGE.get()?;
+    let turn = TURN.fetch_add(1, Ordering::Relaxed) + 1;
+    // Como JSON, el título no puede salirse de su cadena.
+    let title = serde_json::to_string(title).ok()?;
+    eval(&format!("window.__rg&&window.__rg.lyrics&&window.__rg.lyrics({turn},{title})"));
+    let wait = WORDS_CAME.wait_timeout_while(lock(&WORDS), WORDS_WAIT, |w| w.0 < turn);
+    let mut w = wait.unwrap_or_else(std::sync::PoisonError::into_inner).0;
+    (w.0 == turn).then(|| std::mem::take(&mut w.1)).filter(|l| !l.is_empty())
+}
+
+/// Contesta la página. Viene de la web: se acota antes de guardarla.
+pub fn got_lyrics(turn: u32, lines: Lines) {
+    let mut w = lock(&WORDS);
+    if turn > w.0 {
+        *w = (turn, tidy_lines(lines));
+        WORDS_CAME.notify_all();
+    }
+}
+
+fn tidy_lines(lines: Lines) -> Lines {
+    let mut out: Lines = lines
+        .into_iter()
+        .filter(|(t, _)| t.is_finite() && *t >= 0.0)
+        .take(1000)
+        .map(|(t, s)| (t, s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()))
+        .filter(|(_, s): &(f32, String)| !s.is_empty())
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
 }
 
 /// Lanza el hilo. `report` recibe cada cambio de lo que suena y si es de la
@@ -479,7 +523,7 @@ pub fn control(action: Action, own: bool) {
     match action {
         Action::Next => send(Order::Next, own),
         Action::Toggle => send(Order::Toggle, own),
-        Action::Open | Action::Style(_) => {}
+        Action::Open | Action::Style(_) | Action::BinMoved(..) => {}
     }
 }
 
@@ -548,7 +592,15 @@ fn clip(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{audible, decide_own, in_tree, Caps, Manager, OwnCtx, Session};
+    use super::{audible, decide_own, in_tree, tidy_lines, Caps, Manager, OwnCtx, Session};
+
+    #[test]
+    fn lyrics_from_the_page_are_cleaned_and_ordered() {
+        let raw = vec![(5.0, " two \n words ".to_string()), (f32::NAN, "bad".into()), (1.0, "one".into()), (2.0, "  ".into())];
+        assert_eq!(tidy_lines(raw), [(1.0, "one".to_string()), (5.0, "two words".to_string())]);
+        assert_eq!(tidy_lines(vec![(0.0, "a".repeat(900)); 3000]).len(), 1000);
+        assert_eq!(tidy_lines(vec![(0.0, "a".repeat(900))])[0].1.len(), 200);
+    }
 
     const WV: &str = "msedgewebview2.exe";
 

@@ -108,32 +108,10 @@ html.rg-dyn.rg-art .chrome-player::before {
     inset 0 0 0 1px color-mix(in srgb, var(--rg-art-accent) 24%, transparent) !important;
 }
 
-/* Progreso ondulado: shell.js dibuja la onda en un <canvas> encima de la
-   barra de Apple. La barra original se queda debajo, invisible, para poder
-   arrastrar y saltar. */
-html.rg-dyn .player-lcd__progress {
-  position: relative;
-}
-
+/* Progreso: la barra de Apple, sin nada encima, del color de la música. */
 html.rg-dyn amp-playback-controls-progress {
-  --progress-track-color: transparent !important;
-  --progress-track-color-elapsed: transparent !important;
-  --progress-track-color-elapsed-active: transparent !important;
-  --thumb-opacity: 0 !important;
-}
-
-.rg-wave {
-  position: absolute;
-  left: 0;
-  top: -13px;
-  width: 100%;
-  height: 24px;
-  pointer-events: none;
-  z-index: 2;
-}
-
-html:not(.rg-dyn) .rg-wave {
-  display: none;
+  --progress-track-color-elapsed: var(--rg-art-accent) !important;
+  --progress-track-color-elapsed-active: var(--rg-art-accent) !important;
 }
 
 /* --- Ahorro de recursos --- */

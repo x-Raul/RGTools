@@ -102,7 +102,7 @@ static ACTIVE_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 pub enum WidgetStyle {
     /// El de siempre: barras del audio en el color de acento.
     Classic,
-    /// One UI 9: colores de la carátula y cinco olas en el progreso.
+    /// One UI 9: los colores de la carátula y un cometa en el progreso (`comet`).
     #[default]
     Dynamic,
     /// "Pro": las olas rellenas de One UI 9, con crestas blancas (`swell`).
@@ -360,8 +360,21 @@ pub struct Settings {
     pub disk_free: bool,
     /// Lo llenos que están los demás discos, en un círculo al lado.
     pub other_disks: bool,
+    /// La papelera, en el escritorio (`overlay/bin.rs`).
+    pub recycle_bin: bool,
     pub timer: TimerMode,
     pub player: Player,
+    /// Enseña en Discord lo que suena en Apple Music.
+    pub discord: bool,
+    /// El notch, recogido y siempre a la vista en el borde de arriba.
+    pub dock: bool,
+    /// Avisos de Claude Code en el notch (`search/claude.rs`).
+    pub claude: bool,
+    /// Las descargas del navegador, en el notch (`search/downloads.rs`).
+    pub downloads: bool,
+    /// Las pestañas del notch que se pueden quitar.
+    pub music_tab: bool,
+    pub calendar_tab: bool,
     /// Espacio en el Explorador abre Quick Look.
     pub quicklook_explorer: bool,
     /// IA local en el buscador (además de `enabled` en `ai.json`).
@@ -389,8 +402,15 @@ impl Default for Settings {
             meters: Meters::Off,
             disk_free: false,
             other_disks: false,
+            recycle_bin: false,
             timer: TimerMode::Off,
             player: Player::AppleMusic,
+            discord: false,
+            dock: false,
+            claude: false,
+            downloads: false,
+            music_tab: true,
+            calendar_tab: true,
             quicklook_explorer: true,
             ai: true,
             search_skip: 0,
@@ -514,6 +534,27 @@ fn free_minutes_from_json(v: &Value) -> Option<u32> {
         return None;
     }
     Some(v["free_memory_minutes"].as_u64().map_or(FREE_AFTER_DEFAULT, |m| m.min(240) as u32))
+}
+
+/// Dónde se dejó la papelera del escritorio (píxeles de pantalla).
+static BIN_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// `None`: donde siempre, arriba a la derecha.
+pub fn bin_pos() -> Option<(i32, i32)> {
+    *crate::lock::lock(&BIN_POS)
+}
+
+/// Anota dónde se ha dejado y lo guarda (`recycle_bin_pos`: `[x, y]`).
+pub fn set_bin_pos(dir: Option<&std::path::Path>, (x, y): (i32, i32)) {
+    *crate::lock::lock(&BIN_POS) = Some((x, y));
+    if let Some(dir) = dir {
+        update(dir, |v| v["recycle_bin_pos"] = json!([x, y]));
+    }
+}
+
+fn bin_pos_from_json(v: &Value) -> Option<(i32, i32)> {
+    let at = |i: usize| v["recycle_bin_pos"][i].as_i64().and_then(|n| i32::try_from(n).ok());
+    at(0).zip(at(1))
 }
 
 /// Minutos sin actividad antes de apagar la pantalla, si no se cambian.
@@ -668,6 +709,7 @@ pub fn load(dir: &std::path::Path) -> Settings {
     let v = read(dir);
     let _ = OFFSET.set(v["widget_offset"].as_f64().map(|f| f as f32));
     SCREEN_OFF.store(minutes_from_json(&v), Ordering::Relaxed);
+    *crate::lock::lock(&BIN_POS) = bin_pos_from_json(&v);
     SEARCH_AWAKE.store(search_minutes_from_json(&v).unwrap_or(0), Ordering::Relaxed);
     FREE_AFTER.store(free_minutes_from_json(&v).unwrap_or(FREE_NEVER), Ordering::Relaxed);
     let s = from_json(&v);
@@ -725,6 +767,13 @@ fn from_json(v: &Value) -> Settings {
         meters,
         disk_free: flag("disk_free", d.disk_free),
         other_disks: flag("other_disks", d.other_disks),
+        recycle_bin: flag("recycle_bin", d.recycle_bin),
+        discord: flag("discord_status", d.discord),
+        dock: flag("notch_dock", d.dock),
+        claude: flag("claude_alerts", d.claude),
+        downloads: flag("download_alerts", d.downloads),
+        music_tab: flag("notch_music", d.music_tab),
+        calendar_tab: flag("notch_calendar", d.calendar_tab),
         timer,
         player,
         quicklook_explorer: flag("quicklook_explorer", d.quicklook_explorer),
@@ -764,6 +813,13 @@ pub fn save(dir: &std::path::Path, s: Settings) {
         v["meters"] = json!(s.meters.key());
         v["disk_free"] = json!(s.disk_free);
         v["other_disks"] = json!(s.other_disks);
+        v["recycle_bin"] = json!(s.recycle_bin);
+        v["discord_status"] = json!(s.discord);
+        v["notch_dock"] = json!(s.dock);
+        v["claude_alerts"] = json!(s.claude);
+        v["download_alerts"] = json!(s.downloads);
+        v["notch_music"] = json!(s.music_tab);
+        v["notch_calendar"] = json!(s.calendar_tab);
         v["timer_mode"] = json!(s.timer.key());
         v["player"] = json!(s.player.key());
         v["quicklook_explorer"] = json!(s.quicklook_explorer);
@@ -874,6 +930,8 @@ mod tests {
             "flat_bars": true, "song_bars": true, "glow": false, "dynamic_style": false, "keep_awake": true, "screen_care": true,
             "always_on_top": true, "taskbar_style": "blur", "timer_mode": "auto",
             "player": "off", "meters": "both", "disk_free": true, "other_disks": true,
+            "discord_status": true, "recycle_bin": true, "notch_dock": true, "claude_alerts": true,
+            "download_alerts": true, "notch_music": false, "notch_calendar": false,
         });
         let s = from_json(&v);
         assert!(
@@ -881,7 +939,8 @@ mod tests {
         );
         assert_eq!(s.style, WidgetStyle::Classic);
         assert_eq!(s.taskbar, TaskbarStyle::Blur);
-        assert!(s.meters == Meters::Both && s.disk_free && s.other_disks);
+        assert!(s.meters == Meters::Both && s.disk_free && s.other_disks && s.discord && s.recycle_bin && s.dock && s.claude && s.downloads);
+        assert!(!s.music_tab && !s.calendar_tab);
         assert!(Meters::ALL.into_iter().all(|m| Meters::of(m.cpu(), m.ram()) == m));
         assert_eq!(s.timer, TimerMode::Always);
         assert_eq!(s.player, Player::Off);
@@ -944,6 +1003,15 @@ mod tests {
         }
         assert_eq!(WidgetStyle::V2.cycle(false), WidgetStyle::Classic);
         assert_eq!(WidgetStyle::Classic.cycle(true), WidgetStyle::V2);
+    }
+
+    #[test]
+    fn bin_position_needs_both_numbers() {
+        use super::bin_pos_from_json as pos;
+        assert_eq!(pos(&json!({ "recycle_bin_pos": [-300, 40] })), Some((-300, 40)));
+        assert_eq!(pos(&json!({ "recycle_bin_pos": [5] })), None);
+        assert_eq!(pos(&json!({ "recycle_bin_pos": "x" })), None);
+        assert_eq!(pos(&json!({})), None);
     }
 
     #[test]

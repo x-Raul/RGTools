@@ -63,8 +63,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::audio::Source;
 use crate::bars::{self, Bars};
 use crate::settings::{flat_bars, music_accent, Accent, WidgetStyle};
+use crate::comet::Comet;
 use crate::swell::Swell;
-use crate::waves::Waves;
 use crate::mixer_audio::{App, IconSrc, Mixer, WM_DEVICE, WM_SESSIONS, WM_VOLUME};
 use crate::mixer_media::{clock, Loop, Media, Now, WM_MEDIA};
 
@@ -248,6 +248,8 @@ const ART_PAUSED: f32 = 0.86;
 const AMBIENT: usize = 16;
 /// Alto máximo de las olas (DIP), sobre la línea.
 const HILL_H: f32 = 20.0;
+/// Lo que se aparta de la línea la estela de Dynamic.
+const COMET_REACH: f32 = 12.0;
 /// Del borde de arriba de la fila al centro de su deslizador.
 const SLIDER_DY: f32 = 42.0;
 /// Las barritas que forman el deslizador de cada fila, centradas en él.
@@ -771,8 +773,8 @@ struct Ui {
     /// Alto de las olas de lo escuchado (0 = recta): suben al sonar,
     /// bajan en pausa o al arrastrar.
     wave: Anim,
-    /// Olas de Dynamic, con el espectro de la salida (solo sonando).
-    waves: Waves,
+    /// Cometa de Dynamic, con el espectro de la salida (solo sonando).
+    comet: Comet,
     /// La canción de esas olas.
     song: String,
     /// El acento de Windows, como en el widget.
@@ -1107,7 +1109,7 @@ impl Ui {
             text_of: String::new(),
             seek_hot: Anim::new(0.0),
             wave: Anim::new(if playing { 1.0 } else { 0.0 }),
-            waves: Waves::default(),
+            comet: Comet::default(),
             song: String::new(),
             swell: Swell::default(),
             row_bars: HashMap::new(),
@@ -1429,13 +1431,13 @@ impl Ui {
         // Las olas de la canción siguen el espectro de la salida.
         let title = self.now().map_or("", |n| n.title.as_str()).to_owned();
         if title != self.song {
-            self.waves.song(&title);
+            self.comet.song(&title);
             self.song = title;
         }
         let bands = self.row_bars.get("").map_or([0.0; crate::audio::BANDS], |b| *b.bands());
         let loud = bands.iter().copied().fold(0.0, f32::max);
         self.swell.step(dt, if playing { loud } else { 0.0 }, playing);
-        self.waves.step(dt, &bands, playing);
+        self.comet.step(dt, &bands, playing);
         // Una pintura más al acabar una animación: la última sale completa.
         // Con la ola en marcha se pinta cada fotograma (corre sola).
         let anim = !self.appeared.is_empty()
@@ -1534,8 +1536,7 @@ impl Ui {
                 pal
             }
             _ => {
-                let a = rgb(music_accent());
-                vec![a, lerp(a, rgb(WHITE), 0.3), a, lerp(a, rgb(BLACK), 0.2), lerp(a, rgb(WHITE), 0.75)]
+                crate::comet::kin(rgb(music_accent()))
             }
         }
     }
@@ -2342,9 +2343,12 @@ impl Ui {
         let tones = self.tones();
         let pal = &tones[..];
         let main = pal[0];
-        let r = 5.5 + 1.0 * hot;
+        // En Dynamic el punto late con los graves.
+        let beat = if style == WidgetStyle::Dynamic { self.comet.beat() * self.wave.value() } else { 0.0 };
+        let r = 5.5 + 1.0 * hot + 1.2 * beat;
         if style != WidgetStyle::Classic {
-            self.halo_rr(SEEK_L, SEEK_Y - 2.0, fx.max(SEEK_L + 4.0), SEEK_Y + 2.0, 2.0, main, 1.0);
+            let halo = if style == WidgetStyle::Dynamic { 0.45 } else { 1.0 };
+            self.halo_rr(SEEK_L, SEEK_Y - 2.0, fx.max(SEEK_L + 4.0), SEEK_Y + 2.0, 2.0, main, halo);
         }
         match style {
             WidgetStyle::Classic => self.paint_seek_bars(fx, main),
@@ -2354,7 +2358,9 @@ impl Ui {
                     let tw = th - 1.5;
                     self.fill_rr(fx, SEEK_Y - tw / 2.0, SEEK_R, SEEK_Y + tw / 2.0, tw / 2.0, rgba(WHITE, 0.16));
                 }
-                self.paint_waves(fx, pal);
+                // El cometa: la estela alrededor de la línea.
+                self.comet.draw(&self.d2d, &self.rt, (SEEK_L, fx, SEEK_Y), (1.0, COMET_REACH, self.wave.value()), pal, true);
+                self.glow(fx, SEEK_Y, 10.0 + 5.0 * beat, main, 0.3 + 0.35 * beat);
             }
             WidgetStyle::V2 => {
                 self.paint_swell(fx, th, r, main);
@@ -2417,48 +2423,6 @@ impl Ui {
             if let Some(g) = polygon(&self.d2d, &pts, true) {
                 self.rt.FillGeometry(&g, self.color(D2D1_COLOR_F { a: l.alpha, ..lerp(main, white, l.white) }), None);
             }
-        }
-    }
-
-    /// Dynamic (`waves`): cinco olas chicas, cada una de un color de la
-    /// carátula, y una base que engorda hacia el punto.
-    unsafe fn paint_waves(&self, fx: f32, pal: &[D2D1_COLOR_F]) {
-        let (span, amp) = (fx - SEEK_L, self.wave.value());
-        if amp > 0.01 && span > 12.0 {
-            let n = span.ceil() as usize;
-            for i in 0..crate::waves::COUNT {
-                let mut pts: Vec<_> = (0..=n)
-                    .map(|k| {
-                        let x = span * k as f32 / n as f32;
-                        pt(SEEK_L + x, SEEK_Y - amp * HILL_H * 0.9 * self.waves.height(i, x, span))
-                    })
-                    .collect();
-                pts.push(pt(fx, SEEK_Y));
-                pts.push(pt(SEEK_L, SEEK_Y));
-                if let Some(g) = polygon(&self.d2d, &pts, true) {
-                    // Cada una se aclara hacia arriba.
-                    let c = pal[i % pal.len()];
-                    let stops = [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { a: 0.5, ..c } },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { a: 0.9, ..c } },
-                    ];
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: pt(0.0, SEEK_Y - amp * HILL_H * 0.9 * self.waves.crest(i)),
-                        endPoint: pt(0.0, SEEK_Y),
-                    };
-                    let grad = self
-                        .rt
-                        .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                        .and_then(|s| self.rt.CreateLinearGradientBrush(&raw const props, None, &s));
-                    if let Ok(b) = grad {
-                        self.rt.FillGeometry(&g, &b, None);
-                    }
-                }
-            }
-        }
-        let band = [pt(SEEK_L, SEEK_Y - 1.4), pt(fx, SEEK_Y - 2.2), pt(fx, SEEK_Y + 2.2), pt(SEEK_L, SEEK_Y + 1.4)];
-        if let Some(g) = polygon(&self.d2d, &band, true) {
-            self.rt.FillGeometry(&g, self.color(pal[0]), None);
         }
     }
 

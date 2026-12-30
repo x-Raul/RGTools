@@ -7,7 +7,9 @@ mod autostart;
 mod awake;
 mod bars;
 mod browser_tab;
+mod comet;
 mod dev_clean;
+mod discord;
 mod swell;
 mod lock;
 mod log;
@@ -28,7 +30,6 @@ mod taskbar;
 mod timer;
 mod tray;
 mod updater;
-mod waves;
 
 use lock::lock;
 use overlay::{Action, NowPlaying, Overlay};
@@ -88,6 +89,9 @@ fn now_playing(
     art: String,
     pos: Option<f64>,
     dur: Option<f64>,
+    album: Option<String>,
+    cover: Option<String>,
+    link: Option<String>,
 ) {
     #[cfg(debug_assertions)]
     {
@@ -109,6 +113,8 @@ fn now_playing(
     mixer_media::page_time(&np.title, np.pos, np.dur);
     app.state::<Header>().set_own(&np);
     player::set_own_playing(playing);
+    let text = |s: Option<String>| s.map_or_else(String::new, |s| clip(&s));
+    discord::now_playing(&np, text(album), text(cover), text(link));
     overlay.now_playing(np);
 }
 
@@ -135,6 +141,12 @@ fn pins(app: AppHandle, pins: tauri::State<Pins>, names: Vec<String>) {
     }
 }
 
+/// La letra que pidió `media::page_lyrics` (ver `shell.js`); vacía si no hay.
+#[tauri::command]
+fn lyrics(turn: u32, lines: Vec<(f32, String)>) {
+    media::got_lyrics(turn, lines);
+}
+
 /// Botones propios de la ventana (no hay barra de título nativa). Solo estas
 /// acciones: la página no recibe acceso general a la API de ventanas.
 /// Devuelve si "Always on top" está activo, para pintar la chincheta.
@@ -156,6 +168,7 @@ fn window_ctl(window: WebviewWindow, action: String) -> bool {
     on_top::wanted()
 }
 
+#[allow(clippy::too_many_lines)] // El arranque, paso a paso.
 fn main() {
     // `musicrg.exe --timer-helper <pid>`: el ayudante sin ventanas que sostiene
     // los 0,5 ms (ver `timer`). No arranca nada más.
@@ -173,6 +186,7 @@ fn main() {
     // Solo en desarrollo: MUSICRG_SEARCH_DEMO=1 abre el buscador al arrancar,
     // sin reproductor y conviviendo con la MusicRG instalada.
     let search_demo = cfg!(debug_assertions) && std::env::var_os("MUSICRG_SEARCH_DEMO").is_some();
+    let settings_asked = settings_demo;
     let settings_demo = settings_demo || search_demo;
     let mut builder = tauri::Builder::default();
     if !osd_demo && !settings_demo {
@@ -180,16 +194,20 @@ fn main() {
     }
     let result = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![now_playing, window_ctl, pins])
+        .invoke_handler(tauri::generate_handler![now_playing, window_ctl, pins, lyrics])
         .setup(move |app| {
             // Antes de leer nada: la carpeta de ajustes se llamaba `MusicRG`.
             let config_dir = app.path().config_dir().ok().inspect(|d| settings::migrate_dir(d));
+            // Solo en desarrollo: probar los ajustes sin tocar los de verdad.
+            #[cfg(debug_assertions)]
+            let config_dir = std::env::var_os("MUSICRG_CONFIG_DIR").map(std::path::PathBuf::from).or(config_dir);
             let prefs = config_dir.as_deref().map_or_else(Settings::default, settings::load);
             let handle = app.handle().clone();
             let overlay = Overlay::spawn(prefs.widget, prefs.caps, prefs.others, move |action| match action {
                 // Pulsar el widget abre el mezclador, con lo que suena arriba.
                 Action::Open => tray::open_mixer(&handle),
                 Action::Style(style) => tray::set_style(&handle, style),
+                Action::BinMoved(x, y) => tray::save_bin_pos(&handle, (x, y)),
                 Action::Toggle | Action::Next => {
                     let cmd = match action {
                         Action::Next => "next",
@@ -200,9 +218,7 @@ fn main() {
                     }
                 }
             });
-            overlay.set_flat(prefs.flat);
-            overlay.set_style(prefs.style);
-            overlay.set_meters(prefs.meters, prefs.disk_free, prefs.other_disks);
+            tray::dress(&overlay, prefs);
             app.manage(overlay);
             awake::set(prefs.keep_awake);
             // Qué apps suenan, para apartar del mezclador las que llevan rato calladas.
@@ -213,6 +229,10 @@ fn main() {
             quicklook::explorer::set_enabled(prefs.quicklook_explorer);
             ai::set_enabled(prefs.ai);
             search::set_skip(prefs.search_skip);
+            search::set_dock(prefs.dock);
+            search::claude::set_enabled(prefs.claude);
+            search::downloads::set_enabled(prefs.downloads);
+            search::set_tabs(prefs.music_tab, prefs.calendar_tab);
             timer::set_mode(prefs.timer);
             // Los ajustes vigentes existen antes que el reproductor (que lee
             // de ellos qué web abrir) y que el menú.
@@ -245,7 +265,7 @@ fn main() {
             if !autostart::launched_at_login() && !settings_demo && !osd_demo {
                 tray::open_settings(app.handle());
             }
-            if settings_demo && !search_demo {
+            if settings_asked {
                 tray::open_settings(app.handle());
                 // Y con MUSICRG_PLAYER_DEMO=1, el reproductor escondido (para
                 // probar "Free memory when idle" con MUSICRG_IDLE_SECS).
@@ -291,8 +311,9 @@ fn main() {
 }
 
 /// Lo que suena en otras apps (navegador, Spotify...) para el widget y para la
-/// cabecera del menú.
+/// cabecera del menú, y si lo del reproductor va a Discord.
 fn spawn_media(handle: AppHandle) {
+    discord::set_enabled(tray::current(&handle).discord);
     media::spawn(move |np, own| {
         if media::OWN_FROM_PAGE.load(std::sync::atomic::Ordering::Relaxed) {
             player::set_ext_playing(np.playing);
@@ -317,6 +338,10 @@ fn spawn_media(handle: AppHandle) {
 /// el widget sin tocar el reproductor; `MUSICRG_OSD_DEMO=1` alterna el aviso.
 #[cfg(debug_assertions)]
 fn dev_demos(app: &AppHandle, osd_demo: bool) {
+    // La papelera del escritorio, sin tocar los ajustes.
+    if std::env::var_os("MUSICRG_BIN_DEMO").is_some() {
+        app.state::<Overlay>().set_bin(true);
+    }
     if std::env::var_os("MUSICRG_DEMO").is_some() {
         app.state::<Overlay>().now_playing(NowPlaying {
             playing: true,

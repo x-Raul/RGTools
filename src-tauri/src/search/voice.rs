@@ -45,6 +45,103 @@ pub fn intent(text: &str) -> Intent {
     }
 }
 
+const TIMER: &[&str] = &["timer", "temporizador", "cronometro"];
+/// Palabras que pueden acompañar; con cualquier otra ("timer app") es una búsqueda.
+const TIMER_FILL: &[&str] = &[
+    "set", "start", "put", "create", "a", "an", "the", "for", "of", "and", "me", "please", "pon", "ponme", "inicia", "empieza", "crea", "un", "una",
+    "el", "la", "de", "para", "por", "y", "favor",
+];
+
+/// "timer 3", "set a timer for 1 hour 30 minutes", "pon un temporizador de
+/// media hora" → segundos y para qué. Sin unidad, minutos. Las palabras de más
+/// ("timer 3 min coffee") son su nombre, pero solo si la unidad se dijo: si
+/// no, "timer 2 final" es una búsqueda.
+pub fn timer(text: &str) -> Option<(u32, String)> {
+    let mut label: Vec<&str> = Vec::new();
+    let mut unit_said = false;
+    let words = text.split(|c: char| c.is_whitespace() || c == '-').map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty());
+    let (mut total, mut num, mut half, mut named) = (0u32, None::<u32>, false, false);
+    for said in words {
+        let folded = fold(said);
+        let w = folded.as_str();
+        // "30s", "5min": el número pegado a la unidad.
+        let cut = w.find(|c: char| !c.is_ascii_digit()).unwrap_or(w.len());
+        let (n, w) = w.split_at(cut);
+        if let Some(n) = number(n) {
+            if num.is_some() {
+                return None;
+            }
+            num = Some(n);
+        }
+        let unit = match w {
+            "" => continue,
+            "h" | "hour" | "hours" | "hora" | "horas" => 3600,
+            "m" | "min" | "mins" | "minute" | "minutes" | "minuto" | "minutos" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" | "segundo" | "segundos" => 1,
+            "half" | "media" | "medio" => {
+                half = true;
+                continue;
+            }
+            _ if TIMER.contains(&w) => {
+                named = true;
+                continue;
+            }
+            _ if number(w).is_some() => {
+                // "un temporizador", "a timer": artículos, no cifras.
+                if num.is_none() {
+                    num = number(w);
+                }
+                continue;
+            }
+            _ if TIMER_FILL.contains(&w) => continue,
+            // "3x" no es ni una cifra ni un nombre.
+            _ if cut > 0 => return None,
+            _ => {
+                label.push(said);
+                continue;
+            }
+        };
+        unit_said = true;
+        let n = if half { None } else { Some(num.unwrap_or(1)) };
+        total = total.checked_add(n.map_or(Some(unit / 2), |n| n.checked_mul(unit))?)?;
+        (num, half) = (None, false);
+    }
+    if let Some(n) = num {
+        total = total.checked_add(n.checked_mul(60)?)?;
+    }
+    let ok = named && (1..=86_400).contains(&total) && (unit_said || label.is_empty());
+    ok.then(|| (total, label.join(" ").chars().take(40).collect()))
+}
+
+/// Cifras, o los números que se suelen decir (ya sin acentos).
+fn number(w: &str) -> Option<u32> {
+    const WORDS: [(&str, &str, u32); 16] = [
+        ("one", "uno", 1),
+        ("two", "dos", 2),
+        ("three", "tres", 3),
+        ("four", "cuatro", 4),
+        ("five", "cinco", 5),
+        ("six", "seis", 6),
+        ("seven", "siete", 7),
+        ("eight", "ocho", 8),
+        ("nine", "nueve", 9),
+        ("ten", "diez", 10),
+        ("fifteen", "quince", 15),
+        ("twenty", "veinte", 20),
+        ("thirty", "treinta", 30),
+        ("forty", "cuarenta", 40),
+        ("fifty", "cincuenta", 50),
+        ("sixty", "sesenta", 60),
+    ];
+    w.parse().ok().or_else(|| WORDS.iter().find(|(en, es, _)| w == *en || w == *es).map(|(.., n)| *n))
+}
+
+/// 5400 → "1 h 30 min".
+pub fn spoken(secs: u32) -> String {
+    let parts = [(secs / 3600, "h"), (secs / 60 % 60, "min"), (secs % 60, "s")];
+    parts.iter().filter(|(n, _)| *n > 0).map(|(n, u)| format!("{n} {u}")).collect::<Vec<_>>().join(" ")
+}
+
 /// Un programa: acceso directo, ejecutable o app de ClickOnce/web.
 pub fn is_app(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
@@ -87,6 +184,29 @@ pub fn first_press(lparam: isize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timers_in_both_languages() {
+        for (said, secs) in [
+            ("Start a timer for 3 minutes.", 180),
+            ("Set a timer for one hour and 30 minutes", 5400),
+            ("Pon un temporizador de tres minutos", 180),
+            ("Pon un temporizador de media hora.", 1800),
+            ("temporizador de una hora", 3600),
+            ("timer 5", 300),
+            ("timer 90s", 90),
+            ("half an hour timer", 1800),
+            ("3-minute timer", 180),
+        ] {
+            assert_eq!(timer(said), Some((secs, String::new())), "{said}");
+        }
+        assert_eq!(timer("Start a 3 minute timer for Coffee"), Some((180, "Coffee".into())));
+        assert_eq!(timer("pon un temporizador de 10 min para la Pasta"), Some((600, "Pasta".into())));
+        for said in ["timer", "timer app", "timer.rs", "3 minutes", "timer 0", "timer 99999999999", "timer 4000000 hours", "timer 2 3", "timer 2 final", "timer 3x min", ""] {
+            assert_eq!(timer(said), None, "{said}");
+        }
+        assert_eq!((spoken(5400), spoken(180), spoken(61)), ("1 h 30 min".into(), "3 min".into(), "1 min 1 s".into()));
+    }
 
     fn hit(p: &str) -> Hit {
         Hit { path: p.into(), name_at: p.rfind('\\').map_or(0, |i| i + 1), mark: (0, 0), dir: false, score: 0 }

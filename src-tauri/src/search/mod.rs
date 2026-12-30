@@ -5,19 +5,35 @@
 //! - `engine`: el recorrido de los discos, la caché y el vigilante de cambios.
 //! - `ui`: la ventana flotante.
 //! - `thumbs`: miniaturas y vista previa de imágenes (hilo aparte).
+//! - `notch`: la forma de la ventana, su lienzo y los dibujos.
+//! - `nook`: las páginas de música, temporizador y tareas (`lyrics`, la letra;
+//!   `cal`, el calendario; `gcal` e `ics`, el de Google).
+//! - `claude`: qué hacen las sesiones de Claude Code, para avisar en el notch.
+//! - `downloads`: qué descargas hay en marcha y cuáles acaban, para lo mismo.
 //! - `voice`: lo dicho con Av Pág → abrir una app o buscar.
 //!
 //! El plan para añadir IA local está en `docs/search-ai-plan.md`.
 
+mod beat;
+mod cal;
+pub mod claude;
+pub mod downloads;
 mod engine;
+pub mod gcal;
 mod hotkey;
 mod index;
+mod ics;
+mod lyrics;
+mod nook;
+mod notch;
 mod thumbs;
 mod ui;
 mod voice;
 
 pub use engine::{fixed_drives, set_skip};
-pub use ui::awake_changed;
+pub use nook::set_tabs;
+pub use notch::loudness;
+pub use ui::{awake_changed, set_dock};
 
 /// Letras de los discos fijos (`C`, `D`...), para elegir en los ajustes.
 pub fn drive_letters() -> Vec<char> {

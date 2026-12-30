@@ -1,5 +1,6 @@
-//! La ventana del buscador: una barra flotante al estilo de Spotlight que
-//! aparece con Ctrl+Espacio sobre el monitor en el que se trabaja.
+//! La ventana del buscador: un notch negro que baja desde arriba con
+//! Ctrl+Espacio, en el monitor en el que se trabaja (`notch` tiene su forma, la
+//! cara y la onda de la voz). Los resultados se despliegan debajo.
 //!
 //! Nativa (Win32 + Direct2D por software), como los ajustes y el widget:
 //! escondida no pinta ni gasta CPU. La caja de texto es propia (no un EDIT)
@@ -28,7 +29,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,24 +39,29 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows_numerics::{Matrix3x2, Vector2};
 
+use super::claude::{self, Alert, Status, WM_CLAUDE};
+use super::downloads::{self, WM_DOWNLOADS};
 use super::engine::Engine;
 use super::hotkey::Hotkey;
+use super::nook::{self, Nook, Page, TABS_GAP, TABS_H, WM_GOOGLE, WM_SONG};
+use super::notch::{self, Canvas, Mood, Pen, Shape, BUTTON_R, MARGIN, ORBS, ORB_CLAUDE, ORB_FILE, STRIP_H};
 use super::index::{media_prefix, Hit, Media};
 use super::thumbs::{self, Got, Kind, Lru};
 use super::voice;
@@ -73,11 +79,18 @@ const WM_VOICE: u32 = WM_APP + 6;
 const WM_AWAKE: u32 = WM_APP + 7;
 /// Cambió la ventana activa (ver `hotkey`).
 pub(super) const WM_FOREGROUND: u32 = WM_APP + 8;
+/// Hay algo que repintar (ver `invalidate`).
+const WM_DRAW: u32 = WM_APP + 9;
+/// Algo pasó a pantalla completa o salió de ella (ver `hotkey`).
+pub(super) const WM_SHELL: u32 = WM_APP + 10;
+/// Se encendió o se apagó el dock.
+const WM_DOCK: u32 = WM_APP + 11;
+/// Toca un fotograma de lo que se mueva (`beat`).
+pub(super) const WM_BEAT: u32 = WM_APP + 40;
 const T_CARET: usize = 1;
 const T_STATUS: usize = 2;
 const T_AI: usize = 3;
 /// Ensanche del panel y fundido de miniaturas (solo mientras se mueve algo).
-const T_ANIM: usize = 4;
 /// Decide si va el panel, cuando la selección se queda quieta un momento.
 const T_PANEL: usize = 5;
 /// Suelta la caché de miniaturas tras un rato escondida.
@@ -90,6 +103,18 @@ const T_VOICE: usize = 8;
 const T_SLEEP: usize = 9;
 /// Repasa si Ctrl+Espacio debe estar suelto (pantalla completa).
 pub(super) const T_HOTKEY: usize = 10;
+/// Repintar la música, la letra o el temporizador, si se ven y se mueven.
+const T_PAGE: usize = 11;
+/// Acaba el temporizador (una sola vez, a su hora).
+const T_TIMER: usize = 12;
+/// Recoger el aviso del temporizador si nadie lo toca.
+const T_DONE: usize = 13;
+const DONE_MS: u32 = 10_000;
+/// Recoger un aviso de Claude o de una descarga.
+const T_TOAST: usize = 14;
+const TOAST_MS: u32 = 6_000;
+/// Lo que sigue tras volver el usuario, si no estaba cuando salió.
+const BACK_MS: u32 = 3_000;
 const PANEL_DELAY_MS: u32 = 120;
 const FREE_AFTER_MS: u32 = 120_000;
 const WIDEN_MS: f32 = 160.0;
@@ -101,19 +126,29 @@ const AI_AFTER: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 // Paleta de MusicRG (theme.css), la misma que los ajustes.
-const BG: u32 = 0x0013_1318;
-const EDGE: u32 = 0x0026_262f;
-const SEL: u32 = 0x0021_2129;
-const HOVER: u32 = 0x001a_1a21;
+const BG: u32 = 0x0004_0406;
+/// El bocadillo con lo escrito.
+const BUBBLE: u32 = 0x0028_282d;
+const SEL: u32 = 0x001d_1d23;
+const HOVER: u32 = 0x0014_1419;
 const RULE: u32 = 0x0020_2028;
 const LO: u32 = 0x007e_7e8a;
 const FAINT: u32 = 0x004a_4a55;
 const MID: u32 = 0x00b4_b4bf;
 const HI: u32 = 0x00f2_f2f5;
+/// Claude: su color, "ha terminado" y "te espera".
+const CORAL: u32 = 0x00d9_7757;
+const GREEN: u32 = 0x004a_de80;
+const AMBER: u32 = 0x00ff_b03a;
+const SKY: u32 = 0x003b_9eff;
 
 // Medidas en DIP.
 const W: f32 = 680.0;
-const FIELD_H: f32 = 60.0;
+const FIELD_H: f32 = 72.0;
+/// El bocadillo: dónde empieza, su aire a cada lado y su alto.
+const BUBBLE_X: f32 = PAD + 50.0;
+const BUBBLE_PAD: f32 = 16.0;
+const BUBBLE_H: f32 = 42.0;
 const ROW_H: f32 = 50.0;
 const MAX_ROWS: usize = 8;
 const LIST_PAD: f32 = 6.0;
@@ -212,7 +247,10 @@ fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 unsafe fn thread_main(engine: Arc<Engine>) {
     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
     let Some(hwnd) = create_window() else { return };
-    let Some(hotkey) = Hotkey::new(hwnd) else {
+    let hotkey = Hotkey::new(hwnd);
+    #[cfg(debug_assertions)]
+    let hotkey = hotkey.or_else(|| std::env::var_os("MUSICRG_SEARCH_DEMO").map(|_| Hotkey::none(hwnd)));
+    let Some(hotkey) = hotkey else {
         crate::log::line("search: Ctrl+Space is taken by another app");
         let _ = DestroyWindow(hwnd);
         return;
@@ -240,11 +278,25 @@ unsafe fn thread_main(engine: Arc<Engine>) {
     with_ui(|ui| {
         ui.keep_ready();
         ui.hotkey.watch();
+        ui.arm_timer();
+        ui.place(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY));
+        ui.settle();
+        ui.on_claude();
+        ui.on_downloads();
     });
     #[cfg(debug_assertions)]
     if std::env::var_os("MUSICRG_SEARCH_DEMO").is_some() {
         with_ui(|ui| {
+            if std::env::var("MUSICRG_SEARCH_DEMO_PAGE").as_deref() == Ok("closed") {
+                return;
+            }
             ui.show();
+            match std::env::var("MUSICRG_SEARCH_DEMO_PAGE").as_deref() {
+                Ok("nook") => {}
+                Ok("music") => ui.set_page(Page::Music),
+                Ok("calendar") => ui.set_page(Page::Calendar),
+                _ => ui.set_page(Page::Search),
+            }
             if let Ok(q) = std::env::var("MUSICRG_SEARCH_DEMO_QUERY") {
                 ui.insert(&q);
             }
@@ -269,6 +321,17 @@ pub fn awake_changed() {
     if h != 0 {
         // SAFETY: sin punteros; si la ventana ya no existe, solo falla.
         let _ = unsafe { PostMessageW(Some(HWND(h as _)), WM_AWAKE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+static DOCK_ON: AtomicBool = AtomicBool::new(false);
+
+/// El dock: el notch, recogido en una píldora y siempre a la vista arriba.
+pub fn set_dock(on: bool) {
+    let h = HWND_SEARCH.load(Ordering::Acquire);
+    if DOCK_ON.swap(on, Ordering::Relaxed) != on && h != 0 {
+        // SAFETY: sin punteros; si la ventana ya no existe, solo falla.
+        let _ = unsafe { PostMessageW(Some(HWND(h as _)), WM_DOCK, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -337,7 +400,6 @@ unsafe fn create_window() -> Option<HWND> {
     let class = w!("MusicRGSearch");
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DROPSHADOW,
         lpfnWndProc: Some(wndproc),
         hInstance: hinst.into(),
         lpszClassName: class,
@@ -345,8 +407,8 @@ unsafe fn create_window() -> Option<HWND> {
         ..Default::default()
     };
     RegisterClassExW(&raw const wc);
-    let hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
         class,
         w!("RG Tools Search"),
         WS_POPUP,
@@ -359,21 +421,10 @@ unsafe fn create_window() -> Option<HWND> {
         Some(hinst.into()),
         None,
     )
-    .ok()?;
-    let on = BOOL(1);
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const on).cast(), 4);
-    let round = DWMWCP_ROUND;
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), 4);
-    let edge = colorref(EDGE);
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&raw const edge).cast(), 4);
-    Some(hwnd)
+    .ok()
 }
 
-fn colorref(hex: u32) -> u32 {
-    ((hex & 0xff) << 16) | (hex & 0xff00) | ((hex >> 16) & 0xff)
-}
-
-fn rgb(hex: u32) -> D2D1_COLOR_F {
+pub(super) fn rgb(hex: u32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: ((hex >> 16) & 0xff) as f32 / 255.0,
         g: ((hex >> 8) & 0xff) as f32 / 255.0,
@@ -399,10 +450,40 @@ fn thousands(n: usize) -> String {
     out
 }
 
+/// La letra de la app: la variable de Windows 11 o, si no está, Segoe UI.
+pub(super) unsafe fn family(dw: &IDWriteFactory) -> Option<HSTRING> {
+    let mut coll = None;
+    dw.GetSystemFontCollection(&raw mut coll, false).ok()?;
+    let v = HSTRING::from("Segoe UI Variable Text");
+    let (mut i, mut ok) = (0u32, BOOL(0));
+    let found = coll.as_ref().is_some_and(|c| c.FindFamilyName(&v, &raw mut i, &raw mut ok).is_ok() && ok.as_bool());
+    Some(if found { v } else { HSTRING::from("Segoe UI") })
+}
+
+/// En una línea y con puntos suspensivos si no cabe.
+pub(super) unsafe fn text_format(
+    dw: &IDWriteFactory,
+    family: &HSTRING,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    align: DWRITE_TEXT_ALIGNMENT,
+) -> Option<IDWriteTextFormat> {
+    let fmt = dw.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")).ok()?;
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    let _ = fmt.SetTextAlignment(align);
+    if let Ok(sign) = dw.CreateEllipsisTrimmingSign(&fmt) {
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+        let _ = fmt.SetTrimming(&raw const trim, &sign);
+    }
+    Some(fmt)
+}
+
 struct Fmts {
     query: IDWriteTextFormat,
     name: IDWriteTextFormat,
     path: IDWriteTextFormat,
+    /// El título de un aviso.
+    alert: IDWriteTextFormat,
     foot: IDWriteTextFormat,
     foot_r: IDWriteTextFormat,
     /// La respuesta de la IA sobre un archivo: en varias líneas.
@@ -414,41 +495,8 @@ struct Fmts {
 
 impl Fmts {
     unsafe fn new(dw: &IDWriteFactory) -> Option<Self> {
-        let mut coll = None;
-        dw.GetSystemFontCollection(&raw mut coll, false).ok()?;
-        let family = {
-            let v = HSTRING::from("Segoe UI Variable Text");
-            let (mut i, mut ok) = (0u32, BOOL(0));
-            if coll.as_ref().is_some_and(|c| c.FindFamilyName(&v, &raw mut i, &raw mut ok).is_ok() && ok.as_bool()) {
-                v
-            } else {
-                HSTRING::from("Segoe UI")
-            }
-        };
-        let f = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Option<IDWriteTextFormat> {
-            let fmt = dw
-                .CreateTextFormat(
-                    &family,
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )
-                .ok()?;
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetTextAlignment(align);
-            if let Ok(sign) = dw.CreateEllipsisTrimmingSign(&fmt) {
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                let _ = fmt.SetTrimming(&raw const trim, &sign);
-            }
-            Some(fmt)
-        };
+        let family = family(dw)?;
+        let f = |size, weight, align| text_format(dw, &family, size, weight, align);
         let (l, r, c) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ALIGNMENT_CENTER);
         let answer = f(13.5, DWRITE_FONT_WEIGHT_NORMAL, l)?;
         let _ = answer.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
@@ -456,6 +504,7 @@ impl Fmts {
             query: f(20.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
             name: f(14.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
             path: f(11.5, DWRITE_FONT_WEIGHT_NORMAL, l)?,
+            alert: f(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?,
             foot: f(11.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
             foot_r: f(11.0, DWRITE_FONT_WEIGHT_NORMAL, r)?,
             answer,
@@ -472,7 +521,68 @@ struct Ui {
     engine: Arc<Engine>,
     tx: Sender<(u64, String)>,
     slot: Slot,
+    d2d: ID2D1Factory,
     dw: IDWriteFactory,
+    canvas: Canvas,
+    round: ID2D1StrokeStyle,
+    /// Dónde cuelga la píldora (px de pantalla): su centro y el borde de arriba.
+    spot: (i32, i32),
+    /// Ya hay un `WM_DRAW` en camino.
+    dirty: bool,
+    /// Lo abierta que está la píldora (0-1).
+    open: f32,
+    /// Abriéndose o cerrándose: desde cuándo y desde qué `open`.
+    fold: Option<(Instant, f32)>,
+    /// Se está cerrando: para todo lo demás, ya está escondida.
+    closing: bool,
+    /// Alto que se ve, camino de `height()`: (inicio, desde, hasta).
+    cur_h: f32,
+    grow: Option<(Instant, f32, f32)>,
+    /// A quién devolver el foco al cerrar.
+    before: HWND,
+    /// Onda y cara: volumen suavizado y reloj.
+    level: f32,
+    born: Instant,
+    /// La pestaña que se ve, y el paso desde la anterior.
+    page_on: Page,
+    turn: Option<(Instant, Page)>,
+    nook: Nook,
+    hover_tab: Option<Page>,
+    /// Bajó sola a avisar: no coge el foco hasta que se pulsa.
+    notice: bool,
+    /// Cerrada, pero con algo a la vista: el dock, la cuenta atrás (Focus), una
+    /// descarga o un aviso.
+    docked: bool,
+    /// Windows avisa de lo que pasa a pantalla completa (solo con `docked`).
+    shell: bool,
+    /// Lo que hacen las sesiones de Claude, y si acabó alguna desde la última
+    /// vez que se abrió el notch.
+    claude: Status,
+    claude_done: bool,
+    /// Algo se está descargando.
+    loading: bool,
+    /// Cuánto ha salido cada círculo (0-1) y lo ancho que es ahora el dock.
+    orbs: [f32; ORBS],
+    dock_w: f32,
+    /// Escondida por algo a pantalla completa.
+    covered: bool,
+    /// El aviso que se enseña, lo crecido que está (0-1) y su paso a otro
+    /// tamaño: (inicio, desde, hasta).
+    toast: Option<Alert>,
+    /// Cuándo salió (como `GetTickCount`).
+    told_at: u32,
+    /// Se quedó esperando a que volviera alguien.
+    waited: bool,
+    /// El que no se pudo enseñar (notch abierto o algo a pantalla completa):
+    /// sale en cuanto se pueda.
+    missed: Option<Alert>,
+    swell: f32,
+    puff: Option<(Instant, f32, f32)>,
+    /// Cada cuánto corre `T_PAGE` (ms), si corre.
+    pace: Option<u32>,
+    hover_button: bool,
+    /// Solo en desarrollo: enseña la onda sin abrir el micro.
+    demo_voice: bool,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     /// Para el trozo que coincide dentro de cada nombre.
@@ -527,9 +637,12 @@ struct Ui {
     cur_w: f32,
     /// Con panel de vista previa (adonde va la animación).
     wide: bool,
-    /// Animación del ancho: inicio, desde, hasta, centro de la ventana (px).
-    anim: Option<(Instant, f32, f32, i32)>,
+    /// Animación del ancho: inicio, desde, hasta.
+    anim: Option<(Instant, f32, f32)>,
     ticking: bool,
+    /// El último fotograma: lo que se acerca poco a poco va por tiempo, no por
+    /// pasos, y tarda lo mismo a 60 que a 165 Hz.
+    beat: Instant,
     /// En el último dibujo algo estaba a medio fundido.
     fading: bool,
     // -- Quick Look (Espacio) -------------------------------------------------
@@ -567,16 +680,18 @@ fn ai_hit(h: ai::AiHit) -> Hit {
 }
 
 impl Ui {
+    #[allow(clippy::too_many_lines)] // Casi todo, valores iniciales.
     unsafe fn new(hwnd: HWND, hotkey: Hotkey, engine: Arc<Engine>, tx: Sender<(u64, String)>, slot: Slot, ai: Option<AiLink>) -> Option<Self> {
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
         let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let (fmts, nook) = (Fmts::new(&dw)?, Nook::new(hwnd, &dw)?);
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
             ..Default::default()
         };
         let rt = d2d.CreateDCRenderTarget(&raw const props).ok()?;
-        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         let brush = rt.CreateSolidColorBrush(&rgb(HI), None).ok()?;
         let mark = rt.CreateSolidColorBrush(&rgb(HI), None).ok()?;
         let wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
@@ -586,8 +701,43 @@ impl Ui {
             engine,
             tx,
             slot,
-            fmts: Fmts::new(&dw)?,
+            fmts,
+            round: round_stroke(&d2d)?,
+            d2d,
             dw,
+            canvas: Canvas::new(),
+            spot: (0, 0),
+            dirty: false,
+            open: 0.0,
+            fold: None,
+            closing: false,
+            cur_h: FIELD_H,
+            grow: None,
+            before: HWND::default(),
+            level: 0.0,
+            born: Instant::now(),
+            page_on: Page::Search,
+            turn: None,
+            nook,
+            hover_tab: None,
+            notice: false,
+            docked: false,
+            shell: false,
+            claude: Status::Idle,
+            claude_done: false,
+            loading: false,
+            orbs: [0.0; ORBS],
+            dock_w: notch::DOCK_EMPTY_W,
+            covered: false,
+            toast: None,
+            told_at: 0,
+            waited: false,
+            missed: None,
+            swell: 0.0,
+            puff: None,
+            pace: None,
+            hover_button: false,
+            demo_voice: cfg!(debug_assertions) && std::env::var_os("MUSICRG_SEARCH_DEMO_VOICE").is_some(),
             rt,
             brush,
             mark,
@@ -627,6 +777,7 @@ impl Ui {
             wide: false,
             anim: None,
             ticking: false,
+            beat: Instant::now(),
             fading: false,
             navigated: false,
             eat_space: false,
@@ -653,7 +804,10 @@ impl Ui {
     }
 
     fn height(&self) -> f32 {
-        let mut h = FIELD_H;
+        if self.page_on != Page::Search {
+            return self.nook.height(self.page_on);
+        }
+        let mut h = self.body();
         if self.ask.is_some() {
             if self.answer.is_some() {
                 h += 1.0 + self.answer_h + 2.0 * PAD * 0.8;
@@ -671,8 +825,32 @@ impl Ui {
         h
     }
 
+    /// Se está grabando.
+    fn listening(&self) -> bool {
+        self.rec.is_some() || self.demo_voice
+    }
+
+    /// La franja de la onda: con la caja vacía o con la voz en marcha.
+    fn strip(&self) -> bool {
+        self.listening() || self.voice_wait || (self.text.is_empty() && self.ask.is_none())
+    }
+
+    /// Dónde acaba la caja (con la onda) y empiezan los resultados.
+    fn body(&self) -> f32 {
+        FIELD_H + if self.strip() { STRIP_H } else { 0.0 }
+    }
+
+    /// Centro del botón de la voz, si la hay.
+    fn button(&self) -> Option<(f32, f32)> {
+        (self.page_on == Page::Search && (self.voice.is_some() || self.demo_voice)).then_some((self.cur_w - PAD - BUTTON_R, FIELD_H / 2.0))
+    }
+
+    fn on_button(&self, x: f32, y: f32) -> bool {
+        self.button().is_some_and(|(cx, cy)| (x - cx).hypot(y - cy) <= BUTTON_R + 2.0)
+    }
+
     fn row_top(&self, i: usize) -> f32 {
-        FIELD_H + 1.0 + LIST_PAD + (i - self.top) as f32 * ROW_H
+        self.body() + 1.0 + LIST_PAD + (i - self.top) as f32 * ROW_H
     }
 
     /// Resultados en cuadrícula (hay filtro de tipo).
@@ -691,7 +869,7 @@ impl Ui {
         if i < self.top || i >= self.top + self.page() || i >= self.hits.len() {
             return None;
         }
-        let y0 = FIELD_H + 1.0 + LIST_PAD;
+        let y0 = self.body() + 1.0 + LIST_PAD;
         if self.grid() {
             let k = i - self.top;
             let cw = (W - 2.0 * LIST_PAD) / GRID_COLS as f32;
@@ -724,10 +902,10 @@ impl Ui {
         let mut p = POINT::default();
         let _ = ClientToScreen(self.hwnd, &raw mut p);
         Some(RECT {
-            left: p.x + (r.left * s).round() as i32,
-            top: p.y + (r.top * s).round() as i32,
-            right: p.x + (r.right * s).round() as i32,
-            bottom: p.y + (r.bottom * s).round() as i32,
+            left: p.x + ((r.left + MARGIN) * s).round() as i32,
+            top: p.y + ((r.top + MARGIN) * s).round() as i32,
+            right: p.x + ((r.right + MARGIN) * s).round() as i32,
+            bottom: p.y + ((r.bottom + MARGIN) * s).round() as i32,
         })
     }
 
@@ -741,31 +919,59 @@ impl Ui {
 
     /// Lo seleccionado tiene vista previa (imagen, vídeo o PDF).
     fn wants_panel(&self) -> bool {
-        self.ask.is_none() && self.selected().is_some_and(|h| !h.dir && thumbs::has_preview(&h.path))
+        self.page_on == Page::Search && self.ask.is_none() && self.selected().is_some_and(|h| !h.dir && thumbs::has_preview(&h.path))
     }
 
     unsafe fn visible(&self) -> bool {
-        IsWindowVisible(self.hwnd).as_bool()
+        !self.closing && !self.docked && IsWindowVisible(self.hwnd).as_bool()
     }
 
-    /// Aparece centrada en el monitor de la ventana activa, a un quinto de
-    /// la altura, con lo último escrito seleccionado (como Spotlight).
+    /// Baja desde arriba, centrada en el monitor de la ventana activa, en
+    /// `RGok`; en el buscador espera lo último escrito, seleccionado.
     unsafe fn show(&mut self) {
+        self.appear(Page::Nook, false);
+    }
+
+    /// `quiet`: sin quitarle el teclado a nadie ni despertar el índice (el
+    /// aviso del temporizador).
+    unsafe fn appear(&mut self, page: Page, quiet: bool) {
         let fg = GetForegroundWindow();
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &raw mut mi);
-        let work = mi.rcWork;
-        // Primero al monitor (para leer su DPI), luego a su tamaño.
-        let _ = SetWindowPos(self.hwnd, None, work.left, work.top, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE);
-        self.dpi = GetDpiForWindow(self.hwnd).max(96);
-        let s = self.scale();
-        let w = (self.cur_w * s).round() as i32;
-        let x = work.left + ((work.right - work.left) - w) / 2;
-        let y = work.top + (work.bottom - work.top) / 5;
-        let h = (self.height() * s).round() as i32;
-        let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
-        let _ = SetForegroundWindow(self.hwnd);
+        self.place(MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY));
+        if fg != self.hwnd {
+            self.before = fg;
+        }
+        self.closing = false;
+        self.docked = false;
+        self.set_notice(quiet);
+        // Se abre desde el tamaño que tenga el aviso, si había uno.
+        (self.toast, self.puff) = (None, None);
+        self.claude_done &= quiet;
+        let _ = KillTimer(Some(self.hwnd), T_TOAST);
+        let _ = KillTimer(Some(self.hwnd), T_DONE);
+        if page != self.page_on {
+            self.page_on = page;
+            self.wide = self.wants_panel();
+            self.cur_w = if self.wide { W_WIDE } else { W };
+        }
+        self.turn = None;
+        self.wake_page();
+        self.grow = None;
+        self.cur_h = self.height();
+        self.fold = None;
+        if reduced_motion() {
+            self.open = 1.0;
+        } else {
+            self.fold = Some((Instant::now(), self.open));
+        }
+        self.paint();
+        // Solo en desarrollo: enseñarla sin quitarle el teclado a nadie.
+        let quiet = quiet || cfg!(debug_assertions) && std::env::var_os("MUSICRG_SEARCH_DEMO_QUIET").is_some();
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | if quiet { SWP_NOACTIVATE } else { SET_WINDOW_POS_FLAGS(0) };
+        let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        self.tick_on();
+        if !quiet {
+            let _ = SetForegroundWindow(self.hwnd);
+        }
         self.all = !self.text.is_empty();
         self.caret = self.text.len();
         self.caret_on = true;
@@ -774,14 +980,154 @@ impl Ui {
         let _ = KillTimer(Some(self.hwnd), T_FREE);
         let _ = KillTimer(Some(self.hwnd), T_SLEEP);
         self.hidden_at = None;
-        self.warm_up();
+        if page == Page::Search {
+            self.warm_up();
+        }
         self.session = self.session.wrapping_add(1);
         self.navigated = false;
         // Puede haber cambiado el disco desde la última vez.
-        if !self.text.is_empty() {
+        if !self.text.is_empty() && page == Page::Search {
             self.requery();
         }
+        self.set_pace();
         self.invalidate();
+    }
+
+    /// Centrada arriba en ese monitor, a su escala.
+    unsafe fn place(&mut self, mon: HMONITOR) {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &raw mut mi);
+        let (mut dpi, mut dpi_y) = (96, 96);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &raw mut dpi, &raw mut dpi_y);
+        self.dpi = dpi.max(96);
+        self.spot = (i32::midpoint(mi.rcWork.left, mi.rcWork.right), mi.rcWork.top);
+    }
+
+    /// Sin esto, al cerrarse otra ventana Windows le daría el foco (está encima
+    /// de todas) y se quedaría con lo que se teclea.
+    unsafe fn set_notice(&mut self, on: bool) {
+        self.notice = on;
+        let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_NOACTIVATE.0 as isize;
+        SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, if on { ex | flag } else { ex & !flag });
+    }
+
+    /// Cambia de pestaña.
+    unsafe fn set_page(&mut self, page: Page) {
+        if page == self.page_on {
+            return;
+        }
+        if self.rec.take().is_some() || self.voice_wait {
+            // Lo que se estaba diciendo era para el buscador.
+            let _ = KillTimer(Some(self.hwnd), T_VOICE);
+            self.voice_wait = false;
+            self.voice_seq += 1;
+        }
+        self.turn = (!reduced_motion()).then(|| (Instant::now(), self.page_on));
+        self.page_on = page;
+        self.hover = None;
+        self.hover_tab = None;
+        self.wake_page();
+        if page == Page::Search {
+            self.warm_up();
+        }
+        self.set_wide(self.wants_panel());
+        self.resize();
+        self.tick_on();
+        self.invalidate();
+    }
+
+    /// La música solo se sigue con su página a la vista.
+    unsafe fn wake_page(&mut self) {
+        if self.page_on == Page::Search {
+            self.nook.sleep();
+        } else {
+            self.nook.wake(self.page_on, self.scale());
+        }
+        self.set_pace();
+    }
+
+    unsafe fn set_pace(&mut self) {
+        let want = if self.docked {
+            let still = reduced_motion();
+            let bars = DOCK_ON.load(Ordering::Relaxed) && !self.nook.focusing() && self.nook.on_air().1;
+            self.nook.listen_dock(bars && !still && !self.covered);
+            match () {
+                () if self.covered => None,
+                // Las barras y el anillo de la descarga son lo que se mueve.
+                () if !still && (bars || self.loading) => Some(40),
+                () if self.nook.focusing() => self.nook.next_digit(),
+                () => None,
+            }
+        } else if self.visible() || self.hidden_at.is_none() {
+            self.nook.listen(self.page_on);
+            self.nook.pace(self.page_on, reduced_motion())
+        } else {
+            None
+        };
+        if want != self.pace {
+            self.pace = want;
+            match want {
+                Some(ms) => {
+                    SetTimer(Some(self.hwnd), T_PAGE, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), T_PAGE);
+                }
+            }
+        }
+    }
+
+    /// Un solo aviso a la hora de fin; cerrado no gasta nada.
+    unsafe fn arm_timer(&self) {
+        match self.nook.due() {
+            Some(ms) => {
+                SetTimer(Some(self.hwnd), T_TIMER, u32::try_from(ms).unwrap_or(u32::MAX).clamp(10, i32::MAX as u32), None);
+            }
+            None => {
+                let _ = KillTimer(Some(self.hwnd), T_TIMER);
+            }
+        }
+    }
+
+    /// Acabó el temporizador: suena y baja el notch, sin coger el teclado. Con
+    /// un juego a pantalla completa, solo suena.
+    unsafe fn on_time(&mut self) {
+        if self.nook.due().is_some_and(|ms| ms > 0) {
+            self.arm_timer(); // Windows se adelantó un poco.
+            return;
+        }
+        let _ = KillTimer(Some(self.hwnd), T_TIMER);
+        self.nook.finish();
+        if !(cfg!(debug_assertions) && std::env::var_os("MUSICRG_SEARCH_DEMO_QUIET").is_some()) {
+            let _ = PlaySoundW(w!("Notification.Looping.Alarm"), None, SND_ALIAS | SND_ASYNC);
+        }
+        if self.away() {
+            self.come_near();
+        }
+        if self.visible() {
+            // No se quita lo que se estuviera haciendo.
+            self.voice_note = Some(("Time's up", Instant::now()));
+            self.resize();
+            self.set_pace();
+        } else if !self.blocked() {
+            self.nook.big = true;
+            self.appear(Page::Nook, true);
+            SetTimer(Some(self.hwnd), T_DONE, DONE_MS, None);
+        } else if self.docked {
+            self.gone();
+        }
+        self.invalidate();
+    }
+
+    unsafe fn start_timer(&mut self, (secs, label): (u32, String)) {
+        self.nook.start_timer(secs, label);
+        self.arm_timer();
+        self.text.clear();
+        self.caret = 0;
+        self.edited();
+        self.set_page(Page::Nook);
+        self.set_pace();
     }
 
     /// Pone la cuenta para dormir, descontando lo que ya lleva escondido. No
@@ -819,12 +1165,295 @@ impl Ui {
         }
     }
 
+    /// Se cierra recogiéndose hacia arriba. El foco vuelve ya a la ventana de
+    /// antes: lo que se teclee mientras tanto es para ella.
+    unsafe fn fold_up(&mut self) {
+        if !self.visible() {
+            return;
+        }
+        if reduced_motion() {
+            self.hide();
+            return;
+        }
+        self.put_away();
+        self.closing = true;
+        self.fold = Some((Instant::now(), self.open));
+        if GetForegroundWindow() == self.hwnd && !self.before.is_invalid() {
+            let _ = SetForegroundWindow(self.before);
+        }
+        self.tick_on();
+        self.invalidate();
+    }
+
+    /// Se esconde de golpe.
     unsafe fn hide(&mut self) {
+        self.put_away();
+        self.gone();
+    }
+
+    unsafe fn gone(&mut self) {
+        self.tick_off();
+        self.fold = None;
+        self.closing = false;
+        self.open = 0.0;
+        (self.toast, self.puff, self.swell) = (None, None, 0.0);
+        self.settle();
+        self.retell();
+    }
+
+    /// Cerrada: se queda a la vista lo que toque, o nada.
+    unsafe fn settle(&mut self) {
+        let dock = DOCK_ON.load(Ordering::Relaxed);
+        self.docked = dock || self.nook.focusing() || self.toast.is_some() || self.loading || self.orbs[ORB_FILE] > 0.0;
+        if dock {
+            self.nook.follow(self.scale());
+        } else {
+            self.nook.sleep();
+        }
+        if self.docked != self.shell {
+            self.shell = self.docked;
+            super::hotkey::watch_fullscreen(self.hwnd, self.shell);
+        }
+        self.set_pace();
+        if self.docked {
+            self.set_notice(true);
+            self.dock_or_hide();
+            self.tick_on();
+            self.invalidate();
+        } else {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    /// Cerrada del todo, no a medias ni con algo abierto.
+    unsafe fn away(&self) -> bool {
+        !self.closing && !self.visible()
+    }
+
+    /// Noticias de Claude: el dock lo refleja y, si el notch está cerrado, sale
+    /// el aviso. No coge el teclado, y a pantalla completa no sale.
+    unsafe fn on_claude(&mut self) {
+        let (status, alert) = claude::take();
+        if !claude::enabled() {
+            self.claude_done = false;
+            self.missed.take_if(|a| a.file.is_none());
+        }
+        self.claude = status;
+        // Ya se le contestó: el aviso de que esperaba sobra.
+        if status != Status::Waiting {
+            self.missed.take_if(|a| a.asks);
+        }
+        if let Some(a) = alert {
+            self.claude_done |= !a.asks && !self.visible();
+            self.announce(a);
+        }
+        if self.docked {
+            self.tick_on();
+            self.invalidate();
+        }
+    }
+
+    /// Noticias de las descargas: el círculo sigue a la que haya y, al acabar,
+    /// sale el aviso.
+    unsafe fn on_downloads(&mut self) {
+        let (busy, done) = downloads::take();
+        let began = busy && !self.loading;
+        self.loading = busy;
+        if let Some(path) = done {
+            let title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let (n, unit) = crate::overlay::size_text(std::fs::metadata(&path).map_or(0, |m| m.len()));
+            self.announce(Alert { title, line: format!("Downloaded, {n} {unit}"), asks: false, file: Some(path) });
+        }
+        if self.away() {
+            if began {
+                self.come_near();
+            }
+            self.settle();
+        }
+    }
+
+    /// Si no había nada a la vista, saldrá en el monitor que se está usando.
+    unsafe fn come_near(&mut self) {
+        if !self.docked {
+            self.place(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY));
+        }
+    }
+
+    /// Enseña un aviso; si ahora no se puede, lo deja para luego.
+    unsafe fn announce(&mut self, a: Alert) {
+        if self.away() {
+            self.come_near();
+        }
+        if self.blocked() {
+            self.missed = Some(a);
+            // Se queda mirando hasta que acabe la pantalla completa.
+            self.hotkey.foreground_changed();
+        } else if !self.away() {
+            self.missed = Some(a);
+        } else {
+            (self.told_at, self.waited) = (GetTickCount(), false);
+            self.toast = Some(a);
+            self.settle();
+            self.swell_to(1.0);
+            SetTimer(Some(self.hwnd), T_TOAST, TOAST_MS, None);
+        }
+    }
+
+    /// El aviso que quedó pendiente, si ya se puede enseñar.
+    unsafe fn retell(&mut self) {
+        if self.missed.is_some() && self.away() && !self.blocked() {
+            if let Some(a) = self.missed.take() {
+                self.announce(a);
+            }
+        }
+    }
+
+    /// Hay algo a pantalla completa donde saldría el notch: ahí no se enseña
+    /// nada.
+    unsafe fn blocked(&self) -> bool {
+        super::hotkey::covered(POINT { x: self.spot.0, y: self.spot.1 })
+    }
+
+    /// Nadie ha tocado el ratón ni el teclado desde que salió el aviso.
+    unsafe fn unseen(&self) -> bool {
+        let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        // Restar así aguanta que el reloj dé la vuelta.
+        GetLastInputInfo(&raw mut last).as_bool() && (last.dwTime.wrapping_sub(self.told_at) as i32) < 0
+    }
+
+    /// A dónde van los círculos y el ancho del dock.
+    fn goals(&self) -> ([f32; ORBS], f32) {
+        let mut orbs = [0.0; ORBS];
+        orbs[ORB_FILE] = f32::from(self.loading);
+        orbs[ORB_CLAUDE] = f32::from(self.claude != Status::Idle || self.claude_done);
+        let full = self.nook.focusing() || self.nook.on_air().0;
+        (orbs, if full { notch::DOCK.w } else { notch::DOCK_EMPTY_W })
+    }
+
+    /// Acerca los círculos y el dock a su sitio. `true` si aún les falta.
+    unsafe fn slide(&mut self, steps: f32) -> bool {
+        let (orbs, w) = self.goals();
+        let k = if reduced_motion() { 1.0 } else { eased(0.2, steps) };
+        let near = |now: &mut f32, to: f32, eps: f32| {
+            *now += (to - *now) * k;
+            if (to - *now).abs() < eps {
+                *now = to;
+            }
+            (to - *now).abs() > 0.0
+        };
+        let was = self.orbs[ORB_FILE] > 0.0;
+        let mut moving = near(&mut self.dock_w, w, 0.5);
+        for (now, to) in self.orbs.iter_mut().zip(orbs) {
+            moving |= near(now, to, 0.01);
+        }
+        // Se fue el círculo de la descarga: quizá era lo único a la vista.
+        if was && self.orbs[ORB_FILE] <= 0.0 && self.docked {
+            self.settle();
+        }
+        moving
+    }
+
+    /// La forma en la que descansa cerrado.
+    fn rest(&self) -> Shape {
+        match () {
+            () if DOCK_ON.load(Ordering::Relaxed) => Shape { w: self.dock_w, ..notch::DOCK },
+            () if self.nook.focusing() => notch::FOCUS,
+            // Sin píldora de la que salir, la descarga es el propio círculo.
+            () => notch::SMALL.toward(notch::ORB, self.orbs[ORB_FILE]),
+        }
+    }
+
+    /// Hay una píldora fija, y los círculos salen a su lado.
+    fn anchored(&self) -> bool {
+        DOCK_ON.load(Ordering::Relaxed) || self.nook.focusing()
+    }
+
+    /// Lo que se ve ahora de cada círculo: con un aviso solo está el suyo, y al
+    /// abrir se recogen.
+    fn orbs_out(&self) -> [f32; ORBS] {
+        let own = self.toast.as_ref().map(|t| if t.file.is_some() { ORB_FILE } else { ORB_CLAUDE });
+        let shut = (1.0 - self.open / 0.4).max(0.0);
+        std::array::from_fn(|i| {
+            let calm = if self.anchored() { self.orbs[i] } else { 0.0 };
+            let to = if own == Some(i) { 1.0 } else { 0.0 };
+            (calm + (to - calm) * self.swell) * shut
+        })
+    }
+
+    /// Clic con el notch cerrado: el círculo o el aviso de una descarga llevan a
+    /// ella; lo demás abre el notch.
+    unsafe fn click_docked(&mut self, x: f32) {
+        let now = self.rest().toward(notch::TOAST, self.swell);
+        let cx = self.docked_size().0 / 2.0;
+        let (out, half) = (self.orbs_out(), now.h / 2.0);
+        let on_orb = out[ORB_FILE] > 0.5 && (x - now.orbs(cx, out)[ORB_FILE]).abs() <= half + 2.0;
+        let file = self.toast.as_ref().and_then(|t| t.file.clone());
+        if file.is_some() || on_orb || !self.anchored() && self.toast.is_none() && self.loading {
+            match file {
+                Some(f) => reveal(&HSTRING::from(f.as_path())),
+                None => {
+                    if let Some(dir) = downloads::folder() {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        ShellExecuteW(None, PCWSTR::null(), &HSTRING::from(dir.as_path()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                    }
+                }
+            }
+            if self.toast.is_some() {
+                let _ = KillTimer(Some(self.hwnd), T_TOAST);
+                self.swell_to(0.0);
+            }
+            return;
+        }
+        self.nook.big |= self.nook.focusing();
+        self.show();
+    }
+
+    /// Cerrada, una ventana de lo justo: la píldora y sitio para los círculos a
+    /// los dos lados, para que siga centrada.
+    fn docked_size(&self) -> (f32, f32) {
+        let rest = self.rest();
+        let most = if self.toast.is_some() { notch::TOAST } else { Shape { w: rest.w.max(notch::ORB.w), h: rest.h.max(notch::ORB.h), ..rest } };
+        (most.w.max(rest.w) + 2.0 * most.side(), most.h)
+    }
+
+    /// Crece hasta el aviso o se recoge, para que se vea de dónde sale.
+    unsafe fn swell_to(&mut self, to: f32) {
+        if reduced_motion() {
+            self.swell = to;
+            self.swelled();
+        } else {
+            self.puff = Some((Instant::now(), self.swell, to));
+            self.tick_on();
+        }
+        self.invalidate();
+    }
+
+    /// Llegó a su tamaño: recogido, el aviso ya no está.
+    unsafe fn swelled(&mut self) {
+        if self.swell <= 0.0 && self.toast.take().is_some() {
+            self.settle();
+        }
+    }
+
+    /// Lo que está a la vista no tapa un juego ni un vídeo a pantalla completa.
+    unsafe fn dock_or_hide(&mut self) {
+        if self.docked {
+            let covered = self.blocked();
+            let _ = ShowWindow(self.hwnd, if covered { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            if covered != self.covered {
+                self.covered = covered;
+                self.set_pace();
+            }
+        }
+    }
+
+    /// Para todo lo que solo tiene sentido abierta.
+    unsafe fn put_away(&mut self) {
         let _ = KillTimer(Some(self.hwnd), T_CARET);
         let _ = KillTimer(Some(self.hwnd), T_STATUS);
         let _ = KillTimer(Some(self.hwnd), T_AI);
         let _ = KillTimer(Some(self.hwnd), T_PANEL);
-        let _ = KillTimer(Some(self.hwnd), T_ANIM);
+        self.tick_off();
         let _ = KillTimer(Some(self.hwnd), T_QL);
         // Oculta a media grabación: se cancela y no se transcribe nada.
         let _ = KillTimer(Some(self.hwnd), T_VOICE);
@@ -835,11 +1464,20 @@ impl Ui {
         if self.ql_seq.take().is_some() && crate::quicklook::is_open() {
             crate::quicklook::close();
         }
-        self.ticking = false;
-        if let Some((_, _, to, _)) = self.anim.take() {
+        if let Some((_, _, to)) = self.anim.take() {
             self.cur_w = to;
         }
-        let _ = ShowWindow(self.hwnd, SW_HIDE);
+        let _ = KillTimer(Some(self.hwnd), T_PAGE);
+        let _ = KillTimer(Some(self.hwnd), T_DONE);
+        self.pace = None;
+        self.turn = None;
+        self.hover_tab = None;
+        if DOCK_ON.load(Ordering::Relaxed) {
+            self.nook.doze();
+        } else {
+            self.nook.sleep();
+        }
+        self.hover_button = false;
         // Escondida un buen rato, la caché de miniaturas sobra.
         SetTimer(Some(self.hwnd), T_FREE, FREE_AFTER_MS, None);
         self.hidden_at = Some(Instant::now());
@@ -852,17 +1490,21 @@ impl Ui {
         }
     }
 
-    /// Ajusta el alto a lo que hay y el ancho a `cur_w`, sin mover el borde
-    /// de arriba ni el centro.
-    unsafe fn resize(&self) {
-        let mut r = RECT::default();
-        let _ = GetWindowRect(self.hwnd, &raw mut r);
-        let s = self.scale();
-        let (w, h) = ((self.cur_w * s).round() as i32, (self.height() * s).round() as i32);
-        if r.bottom - r.top != h || r.right - r.left != w {
-            let center = self.anim.map_or(i32::midpoint(r.left, r.right), |a| a.3);
-            let _ = SetWindowPos(self.hwnd, None, center - w / 2, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    /// Lleva el alto a lo que hay (animado, salvo con "reducir movimiento" o
+    /// escondida). La ventana cambia de tamaño al pintarse.
+    unsafe fn resize(&mut self) {
+        let to = self.height();
+        if (self.grow.map_or(self.cur_h, |g| g.2) - to).abs() < 0.5 {
+            return;
         }
+        if reduced_motion() || !self.visible() {
+            self.grow = None;
+            self.cur_h = to;
+        } else {
+            self.grow = Some((Instant::now(), self.cur_h, to));
+            self.tick_on();
+        }
+        self.invalidate();
     }
 
     /// Con o sin panel: ensancha o estrecha la ventana (animado, salvo con
@@ -877,9 +1519,7 @@ impl Ui {
             self.anim = None;
             self.cur_w = to;
         } else {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &raw mut r);
-            self.anim = Some((Instant::now(), self.cur_w, to, i32::midpoint(r.left, r.right)));
+            self.anim = Some((Instant::now(), self.cur_w, to));
             self.tick_on();
         }
         self.resize();
@@ -888,26 +1528,74 @@ impl Ui {
 
     unsafe fn tick_on(&mut self) {
         if !self.ticking {
-            self.ticking = SetTimer(Some(self.hwnd), T_ANIM, 10, None) != 0;
+            self.ticking = super::beat::start(self.hwnd);
+            self.beat = Instant::now();
         }
     }
 
-    /// Un paso de la animación del ancho (y de los fundidos).
+    unsafe fn tick_off(&mut self) {
+        if std::mem::take(&mut self.ticking) {
+            super::beat::stop();
+        }
+    }
+
+    /// Un paso de lo que se mueva: abrir y cerrar, alto, ancho, onda y fundidos.
     unsafe fn tick(&mut self) {
-        if let Some((t0, from, to, _)) = self.anim {
+        let past = |t0: Instant, ms: f32| (t0.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0);
+        let steps = (std::mem::replace(&mut self.beat, Instant::now()).elapsed().as_secs_f32() / STEP).min(4.0);
+        if let Some((t0, from)) = self.fold {
+            let p = past(t0, if self.closing { notch::CLOSE_MS } else { notch::OPEN_MS });
+            let to = if self.closing { 0.0 } else { 1.0 };
+            self.open = from + (to - from) * notch::spring(p);
+            if p >= 1.0 {
+                self.fold = None;
+                if self.closing {
+                    self.gone();
+                    return;
+                }
+                self.swell = 0.0;
+            }
+        }
+        if let Some((t0, from, to)) = self.puff {
+            let p = past(t0, notch::TOAST_MS);
+            self.swell = from + (to - from) * notch::spring(p);
+            if p >= 1.0 {
+                self.puff = None;
+                self.swell = to;
+                self.swelled();
+            }
+        }
+        if let Some((t0, from, to)) = self.grow {
+            let p = past(t0, notch::GROW_MS);
+            self.cur_h = from + (to - from) * notch::ease_out(p);
+            if p >= 1.0 {
+                self.grow = None;
+                self.cur_h = to;
+            }
+        }
+        self.turn.take_if(|(t, _)| past(*t, notch::PAGE_MS) >= 1.0);
+        let heard = match &self.rec {
+            Some((r, _)) => r.level(),
+            None if self.demo_voice => 0.75,
+            None => 0.0,
+        };
+        // Sube deprisa y baja despacio, como la voz.
+        self.level += (heard - self.level) * eased(if heard > self.level { 0.45 } else { 0.12 }, steps);
+        let voice = self.listening() || self.voice_wait || self.level > 0.02;
+        if let Some((t0, from, to)) = self.anim {
             let p = (t0.elapsed().as_secs_f32() * 1000.0 / WIDEN_MS).min(1.0);
             let e = 1.0 - (1.0 - p).powi(3);
             self.cur_w = from + (to - from) * e;
-            self.resize();
             if p >= 1.0 {
                 self.anim = None;
                 self.cur_w = to;
             }
         }
+        let sliding = self.docked && self.slide(steps);
         self.invalidate();
-        if self.anim.is_none() && !self.fading {
-            let _ = KillTimer(Some(self.hwnd), T_ANIM);
-            self.ticking = false;
+        let moving = sliding || self.fold.is_some() || self.grow.is_some() || self.anim.is_some() || self.turn.is_some() || self.puff.is_some();
+        if !moving && !voice && !self.fading {
+            self.tick_off();
         }
     }
 
@@ -1005,8 +1693,11 @@ impl Ui {
         self.rt.CreateBitmap(size, Some(img.px.as_ptr().cast()), img.w * 4, &raw const props).ok()
     }
 
-    unsafe fn invalidate(&self) {
-        let _ = InvalidateRect(Some(self.hwnd), None, false);
+    /// Pide un repintado; varios seguidos son uno solo.
+    unsafe fn invalidate(&mut self) {
+        if !self.dirty {
+            self.dirty = PostMessageW(Some(self.hwnd), WM_DRAW, WPARAM(0), LPARAM(0)).is_ok();
+        }
     }
 
     unsafe fn requery(&mut self) {
@@ -1404,11 +2095,7 @@ impl Ui {
                 ShellExecuteW(None, verb, &path, PCWSTR::null(), &dir, SW_SHOWNORMAL);
             }
             Open::Reveal => {
-                let pidl = ILCreateFromPathW(&path);
-                if !pidl.is_null() {
-                    let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
-                    ILFree(Some(pidl));
-                }
+                reveal(&path);
             }
         }
     }
@@ -1441,15 +2128,18 @@ impl Ui {
         if self.rec.is_some() {
             return;
         }
+        self.set_page(Page::Search);
         let rec = self.voice.as_ref().map(|_| crate::ai::speech::record(VOICE_MAX));
         match rec {
             Some(Ok(r)) => {
                 self.rec = Some((r, Instant::now()));
                 self.voice_note = None;
                 SetTimer(Some(self.hwnd), T_VOICE, VOICE_MAX.as_millis() as u32, None);
+                self.tick_on();
             }
             _ => self.voice_note = Some(("Voice unavailable", Instant::now())),
         }
+        self.resize();
         self.invalidate();
     }
 
@@ -1457,13 +2147,12 @@ impl Ui {
     unsafe fn voice_up(&mut self) {
         let _ = KillTimer(Some(self.hwnd), T_VOICE);
         let Some((rec, since)) = self.rec.take() else { return };
+        let voice = self.voice.clone().filter(|_| since.elapsed() >= VOICE_MIN);
+        self.voice_wait = voice.is_some();
+        self.resize();
         self.invalidate();
-        let Some(voice) = self.voice.clone() else { return };
-        if since.elapsed() < VOICE_MIN {
-            return;
-        }
+        let Some(voice) = voice else { return };
         self.voice_seq += 1;
-        self.voice_wait = true;
         let (seq, slot, h) = (self.voice_seq, Arc::clone(&self.voice_slot), self.hwnd.0 as isize);
         let _ = std::thread::Builder::new().name("rg-voice".into()).spawn(move || {
             let out = rec.finish().and_then(|pcm| voice.transcribe(&pcm)).map_err(|e| e.0);
@@ -1480,6 +2169,7 @@ impl Ui {
             return;
         }
         self.voice_wait = false;
+        self.resize();
         let text = match out {
             Err(e) => {
                 #[cfg(debug_assertions)]
@@ -1492,6 +2182,10 @@ impl Ui {
             }
             Ok(t) => t,
         };
+        if let Some(secs) = text.as_deref().filter(|_| self.ask.is_none()).and_then(voice::timer) {
+            self.start_timer(secs);
+            return;
+        }
         let intent = match text {
             None => voice::Intent::Nothing,
             // En modo pregunta va tal cual a la pregunta, sin enviarla.
@@ -1527,6 +2221,11 @@ impl Ui {
         }
     }
 
+    /// Lo escrito pide un temporizador (y no se está eligiendo un archivo).
+    fn typed_timer(&self) -> Option<(u32, String)> {
+        if self.navigated { None } else { voice::timer(&self.text) }
+    }
+
     unsafe fn copy_path(&self) {
         let Some(hit) = self.selected() else { return };
         let wide: Vec<u16> = hit.path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1546,9 +2245,10 @@ impl Ui {
         let _ = CloseClipboard();
     }
 
-    unsafe fn paste(&mut self) {
+    /// La primera línea de texto del portapapeles, sin comillas alrededor.
+    unsafe fn clipboard(&self) -> String {
         if OpenClipboard(Some(self.hwnd)).is_err() {
-            return;
+            return String::new();
         }
         let mut s = String::new();
         if let Ok(h) = GetClipboardData(13) {
@@ -1565,7 +2265,11 @@ impl Ui {
         }
         let _ = CloseClipboard();
         // Una ruta pegada entre comillas (Copiar como ruta) se busca sin ellas.
-        let s = s.lines().next().unwrap_or("").trim().trim_matches('"').to_string();
+        s.lines().next().unwrap_or("").trim().trim_matches('"').to_string()
+    }
+
+    unsafe fn paste(&mut self) {
+        let s = self.clipboard();
         self.insert(&s);
     }
 
@@ -1574,12 +2278,73 @@ impl Ui {
     fn dip(&self, lp: LPARAM) -> (f32, f32) {
         let x = f32::from((lp.0 & 0xffff) as u16 as i16);
         let y = f32::from(((lp.0 >> 16) & 0xffff) as u16 as i16);
-        (x / self.scale(), y / self.scale())
+        (x / self.scale() - MARGIN, y / self.scale() - MARGIN)
+    }
+
+    /// Teclas de las páginas Nook y Music. En Nook, escribir es una tarea
+    /// nueva; en Music, Espacio es play/pausa y escribir va al buscador.
+    unsafe fn on_page_key(&mut self, vk: VIRTUAL_KEY, ctrl: bool) -> bool {
+        match vk {
+            VK_ESCAPE if self.nook.draft.is_empty() => self.fold_up(),
+            VK_ESCAPE => self.nook.draft.clear(),
+            VK_RETURN => self.nook.add(self.page_on),
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.page_on == Page::Calendar => self.nook.walk(match vk {
+                VK_LEFT => -1,
+                VK_RIGHT => 1,
+                VK_UP => -7,
+                _ => 7,
+            }),
+            VK_BACK if ctrl => self.nook.draft.clear(),
+            VK_BACK => {
+                self.nook.draft.pop();
+            }
+            VK_SPACE if self.page_on == Page::Music => {
+                self.nook.play_pause();
+                self.eat_space = true;
+            }
+            _ if ctrl && vk.0 == u16::from(b'V') && self.page_on != Page::Music => {
+                let s = self.clipboard();
+                self.nook.write(&s);
+            }
+            _ => return false,
+        }
+        self.invalidate();
+        true
+    }
+
+    unsafe fn on_char(&mut self, c: char) {
+        if matches!(self.page_on, Page::Nook | Page::Calendar) {
+            if std::mem::take(&mut self.nook.big) {
+                self.resize(); // Las tareas se escriben en la página normal.
+                self.set_pace();
+            }
+            self.nook.write(c.encode_utf8(&mut [0; 4]));
+            self.caret_on = true;
+            self.invalidate();
+            return;
+        }
+        if self.page_on == Page::Music {
+            self.all = true; // Empieza de cero.
+            self.set_page(Page::Search);
+        }
+        self.insert(c.encode_utf8(&mut [0; 4]));
     }
 
     unsafe fn on_key(&mut self, vk: VIRTUAL_KEY) -> bool {
         let ctrl = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
         let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+        if ctrl && vk == VK_TAB {
+            self.set_page(self.page_on.step(shift));
+            return true;
+        }
+        let digit = usize::from(vk.0).checked_sub(usize::from(b'1')).filter(|_| ctrl);
+        if let Some(p) = digit.and_then(Page::nth) {
+            self.set_page(p);
+            return true;
+        }
+        if self.page_on != Page::Search {
+            return self.on_page_key(vk, ctrl);
+        }
         if self.ask.is_some() {
             match vk {
                 VK_ESCAPE if self.text.is_empty() => self.leave_ask(),
@@ -1602,6 +2367,11 @@ impl Ui {
             }
             _ if ctrl && vk.0 == u16::from(b'Y') => {
                 self.quick_look();
+            }
+            VK_RETURN if !ctrl && !shift && self.typed_timer().is_some() => {
+                if let Some(secs) = self.typed_timer() {
+                    self.start_timer(secs);
+                }
             }
             VK_RETURN => self.open(match (ctrl, shift) {
                 (true, true) => Open::Admin,
@@ -1633,7 +2403,7 @@ impl Ui {
         match vk {
             VK_ESCAPE => {
                 if self.text.is_empty() {
-                    self.hide();
+                    self.fold_up();
                 } else {
                     self.text.clear();
                     self.caret = 0;
@@ -1669,8 +2439,11 @@ impl Ui {
         match id {
             T_CARET => {
                 self.caret_on = !self.caret_on;
-                self.invalidate();
+                if self.page_on == Page::Search || !self.nook.draft.is_empty() {
+                    self.invalidate();
+                }
             }
+            T_STATUS if self.page_on != Page::Search => self.nook.poll(),
             T_STATUS => {
                 // "Indexing…" cuenta mientras se recorre.
                 let scanning = self.engine.scanning.load(Ordering::Relaxed);
@@ -1691,7 +2464,6 @@ impl Ui {
             }
             T_AI => self.ai_now(),
             T_VOICE => self.voice_up(),
-            T_ANIM => self.tick(),
             T_PANEL => {
                 let _ = KillTimer(Some(self.hwnd), T_PANEL);
                 self.set_wide(self.wants_panel());
@@ -1701,12 +2473,39 @@ impl Ui {
                     self.after_quick_look();
                 }
             }
-            T_HOTKEY => self.hotkey.recheck(),
+            T_HOTKEY => {
+                self.hotkey.recheck();
+                self.dock_or_hide();
+                self.retell();
+                // Sin el foco, nadie avisa de que acaba: se sigue mirando.
+                if self.docked && self.covered || self.missed.is_some() {
+                    self.hotkey.look_again();
+                }
+            }
+            T_PAGE => {
+                self.nook.step(reduced_motion());
+                self.set_pace();
+                self.invalidate();
+            }
+            T_TIMER => self.on_time(),
+            T_DONE => self.fold_up(),
+            T_TOAST => {
+                // Si no había nadie, espera a que vuelva y le da un momento.
+                let unseen = self.unseen();
+                if unseen || std::mem::take(&mut self.waited) {
+                    self.waited = unseen;
+                    SetTimer(Some(self.hwnd), T_TOAST, if unseen { 500 } else { BACK_MS }, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), T_TOAST);
+                    self.swell_to(0.0);
+                }
+            }
             T_FREE => {
                 let _ = KillTimer(Some(self.hwnd), T_FREE);
                 if !self.visible() {
                     self.cache.clear();
                     self.pending.clear();
+                    self.canvas.free();
                 }
             }
             T_SLEEP => {
@@ -1724,7 +2523,12 @@ impl Ui {
     }
 
     /// Rueda: de dos en dos filas en la lista, de fila en fila en la cuadrícula.
-    unsafe fn on_wheel(&mut self, d: i16) {
+    unsafe fn on_wheel(&mut self, d: i16, x: f32) {
+        if self.page_on != Page::Search {
+            self.nook.wheel(self.page_on, x, d > 0);
+            self.invalidate();
+            return;
+        }
         let len = self.hits.len();
         self.navigated = true;
         if self.grid() {
@@ -1742,9 +2546,118 @@ impl Ui {
 
     unsafe fn on_hotkey(&mut self) {
         if self.visible() && GetForegroundWindow() == self.hwnd {
-            self.hide();
+            self.fold_up();
         } else if self.hotkey.pressed() {
             self.show();
+        }
+    }
+
+    /// La pestaña bajo (x, y), en DIP de la píldora.
+    fn tab_at(&self, x: f32, y: f32) -> Option<Page> {
+        nook::tab_at(self.cur_w / 2.0, self.page_on, x, y - self.cur_h - TABS_GAP)
+    }
+
+    /// Dónde está el ratón (DIP de la píldora), sin mensaje que lo diga.
+    unsafe fn cursor_dip(&self) -> (f32, f32) {
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&raw mut p);
+        let _ = ScreenToClient(self.hwnd, &raw mut p);
+        (p.x as f32 / self.scale() - MARGIN, p.y as f32 / self.scale() - MARGIN)
+    }
+
+    unsafe fn set_cursor(&self) {
+        let (x, y) = self.cursor_dip();
+        let cursor = if self.docked || self.on_button(x, y) || self.hover_tab.is_some() || self.nook.hot() {
+            IDC_HAND
+        } else if self.page_on == Page::Search && y < FIELD_H && x > BUBBLE_X {
+            IDC_IBEAM
+        } else {
+            IDC_ARROW
+        };
+        SetCursor(LoadCursorW(None, cursor).ok());
+    }
+
+    unsafe fn on_mouse(&mut self, m: u32, wp: WPARAM, lp: LPARAM) {
+        if self.docked && m != WM_LBUTTONDOWN {
+            return;
+        }
+        match m {
+            WM_MOUSEMOVE => {
+                if !self.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    self.tracking = TrackMouseEvent(&raw mut tme).is_ok();
+                }
+                let (x, y) = self.dip(lp);
+                let tab = self.tab_at(x, y);
+                let on_page = self.nook.hover(self.page_on, (self.page_on != Page::Search).then_some((x, y)));
+                let search = self.page_on == Page::Search;
+                let (h, b) = (self.item_at(x, y).filter(|_| search), self.on_button(x, y));
+                if h != self.hover || b != self.hover_button || on_page || tab != self.hover_tab {
+                    self.hover_tab = tab;
+                    self.hover = h;
+                    self.hover_button = b;
+                    self.invalidate();
+                }
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                self.hover = None;
+                self.hover_button = false;
+                self.hover_tab = None;
+                self.nook.hover(self.page_on, None);
+                self.invalidate();
+            }
+            WM_LBUTTONDOWN => {
+                if self.docked {
+                    self.click_docked(self.dip(lp).0);
+                    return;
+                }
+                if self.notice {
+                    self.set_notice(false);
+                    let _ = KillTimer(Some(self.hwnd), T_DONE);
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+                let (x, y) = self.dip(lp);
+                if let Some(tab) = self.tab_at(x, y) {
+                    self.set_page(tab);
+                } else if self.page_on != Page::Search {
+                    let was = self.nook.focusing();
+                    self.nook.click(self.page_on, x, y);
+                    self.resize();
+                    if self.nook.focusing() && !was {
+                        self.fold_up();
+                        return;
+                    }
+                    self.arm_timer();
+                    self.set_pace();
+                    self.invalidate();
+                } else if self.on_button(x, y) {
+                    // Un clic empieza a escuchar; otro, acaba.
+                    if self.rec.is_some() {
+                        self.voice_up();
+                    } else {
+                        self.voice_down();
+                    }
+                } else if self.ask.is_none() {
+                    if self.chip_rect().is_some_and(|c| x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
+                        self.toggle_media();
+                    } else if let Some(i) = self.item_at(x, y) {
+                        self.sel = i;
+                        self.open(Open::Default);
+                    } else if self.wide && x >= W && y > self.body() && y < self.height() - FOOT_H {
+                        // Clic en la vista previa: abre lo seleccionado.
+                        self.open(Open::Default);
+                    }
+                }
+            }
+            // La rueda trae el ratón en píxeles de pantalla.
+            WM_MOUSEWHEEL => self.on_wheel(((wp.0 >> 16) & 0xffff) as u16 as i16, self.cursor_dip().0),
+            _ => {}
         }
     }
 
@@ -1754,23 +2667,63 @@ impl Ui {
         }
         match m {
             WM_HOTKEY => self.on_hotkey(),
-            WM_FOREGROUND => self.hotkey.foreground_changed(),
+            WM_FOREGROUND => {
+                self.hotkey.foreground_changed();
+                self.dock_or_hide();
+                self.retell();
+            }
+            WM_SHELL if wp.0 as u32 == ABN_FULLSCREENAPP => {
+                self.hotkey.foreground_changed();
+                self.dock_or_hide();
+            }
+            WM_DOCK if self.away() => self.settle(),
+            WM_CLAUDE => self.on_claude(),
+            WM_DOWNLOADS => self.on_downloads(),
+            // Otra resolución, otro monitor o la barra de tareas en otro sitio.
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE if self.docked => {
+                self.place(MonitorFromPoint(POINT { x: self.spot.0, y: self.spot.1 }, MONITOR_DEFAULTTOPRIMARY));
+                self.invalidate();
+            }
             WM_RESULTS => self.on_results(),
             WM_AI => self.on_ai(),
             WM_VOICE => self.on_voice(),
+            WM_SONG => {
+                // Cerrada no hace falta la letra, solo la canción.
+                self.nook.on_song(if self.docked { Page::Nook } else { self.page_on }, &self.rt);
+                self.set_pace();
+                if self.docked {
+                    self.tick_on();
+                }
+                self.invalidate();
+            }
+            WM_GOOGLE => {
+                self.nook.on_google();
+                self.invalidate();
+            }
+            crate::mixer_media::WM_MEDIA => self.nook.refresh(),
             WM_AWAKE => self.keep_ready(),
             thumbs::WM_THUMBS => self.on_thumbs(),
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(self.hwnd, &raw mut ps);
-                self.paint(dc);
-                let _ = EndPaint(self.hwnd, &raw const ps);
+            WM_BEAT => {
+                if self.ticking {
+                    self.tick();
+                }
+            }
+            WM_DRAW => {
+                self.dirty = false;
+                if self.closing || self.docked || self.visible() {
+                    self.paint();
+                }
+                // Pintado: ya puede venir otro fotograma.
+                super::beat::done();
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_ACTIVATE => {
                 // Si el foco se va a Quick Look, el buscador se queda detrás.
                 if (wp.0 & 0xffff) as u32 == WA_INACTIVE && !(self.ql_seq.is_some() && crate::quicklook::is_open()) {
-                    self.hide();
+                    self.fold_up();
+                } else {
+                    // Alguien lo está usando: ya no se cierra solo.
+                    let _ = KillTimer(Some(self.hwnd), T_DONE);
                 }
             }
             WM_QL_MOVE => self.on_ql_move(wp.0),
@@ -1788,61 +2741,17 @@ impl Ui {
                     if c == ' ' && std::mem::take(&mut self.eat_space) {
                         return Some(LRESULT(0));
                     }
-                    self.insert(c.encode_utf8(&mut [0; 4]));
+                    self.on_char(c);
                 }
             }
             WM_TIMER => self.on_timer(wp.0),
-            WM_MOUSEMOVE => {
-                if !self.tracking {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: self.hwnd,
-                        dwHoverTime: 0,
-                    };
-                    self.tracking = TrackMouseEvent(&raw mut tme).is_ok();
-                }
-                let (x, y) = self.dip(lp);
-                let h = self.item_at(x, y);
-                if h != self.hover {
-                    self.hover = h;
-                    self.invalidate();
-                }
-            }
-            WM_MOUSELEAVE => {
-                self.tracking = false;
-                self.hover = None;
-                self.invalidate();
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = self.dip(lp);
-                if self.ask.is_none() {
-                    if self.chip_rect().is_some_and(|c| x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
-                        self.toggle_media();
-                    } else if let Some(i) = self.item_at(x, y) {
-                        self.sel = i;
-                        self.open(Open::Default);
-                    } else if self.wide && x >= W && y > FIELD_H && y < self.height() - FOOT_H {
-                        // Clic en la vista previa: abre lo seleccionado.
-                        self.open(Open::Default);
-                    }
-                }
-            }
-            WM_MOUSEWHEEL => self.on_wheel(((wp.0 >> 16) & 0xffff) as u16 as i16),
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_MOUSEWHEEL => self.on_mouse(m, wp, lp),
             WM_DPICHANGED => {
                 self.dpi = u32::from((wp.0 & 0xffff) as u16).max(96);
-                self.resize();
                 self.invalidate();
             }
             WM_SETCURSOR => {
-                let (x, y) = {
-                    let mut p = POINT::default();
-                    let _ = GetCursorPos(&raw mut p);
-                    let _ = ScreenToClient(self.hwnd, &raw mut p);
-                    (p.x as f32 / self.scale(), p.y as f32 / self.scale())
-                };
-                let cursor = if y < FIELD_H && x > TEXT_X - 8.0 { IDC_IBEAM } else { IDC_ARROW };
-                SetCursor(LoadCursorW(None, cursor).ok());
+                self.set_cursor();
                 return Some(LRESULT(1));
             }
             _ => return None,
@@ -1885,26 +2794,212 @@ impl Ui {
         );
     }
 
-    unsafe fn paint(&mut self, dc: HDC) {
-        let mut cr = RECT::default();
-        let _ = GetClientRect(self.hwnd, &raw mut cr);
-        if self.rt.BindDC(dc, &raw const cr).is_err() {
+    /// Pinta la ventana entera y la pone en su sitio.
+    unsafe fn paint(&mut self) {
+        let s = self.scale();
+        let px = |v: f32| (v * s).round() as i32;
+        let rest = self.rest();
+        let now = rest.toward(notch::TOAST, self.swell).toward(Shape::open(self.cur_w, self.cur_h), self.open);
+        // En reposo, una ventana de lo justo; abierta, del tamaño final.
+        let (fw, fh) = if self.docked { self.docked_size() } else { (self.cur_w, self.cur_h + TABS_GAP + TABS_H) };
+        let (w, h) = (px(fw + 2.0 * MARGIN), px(fh + 2.0 * MARGIN));
+        if !self.canvas.bind(&self.rt, w, h) {
             return;
         }
         let dpi = self.dpi as f32;
         self.rt.SetDpi(dpi, dpi);
         self.rt.BeginDraw();
-        self.rt.Clear(Some(&rgb(BG)));
+        self.rt.Clear(Some(&D2D1_COLOR_F::default()));
+        self.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: MARGIN, M32: MARGIN });
+        let (cx, ph) = (fw / 2.0, now.h);
+        let (shape, rad) = (now.rect(cx), now.radius());
+        // Nada por encima del borde: podría haber otro monitor.
+        self.rt.PushAxisAlignedClip(&rect(-MARGIN, -now.gap, fw + MARGIN, fh + MARGIN), D2D1_ANTIALIAS_MODE_ALIASED);
+        self.paint_orbs(cx, now);
+        self.pen().body(shape, rad, BG);
+        // Quieta, nada llega a las esquinas; a medio mover hay que recortar.
+        let round = D2D1_ROUNDED_RECT { rect: shape, radiusX: rad, radiusY: rad };
+        let clip = (self.open < 1.0 || self.grow.is_some())
+            .then(|| self.d2d.CreateRoundedRectangleGeometry(&raw const round).ok())
+            .flatten();
+        let alpha = notch::content_alpha(self.open);
+        if self.open < 0.4 {
+            self.paint_rest(cx, rest, ph, 1.0 - self.open / 0.4);
+        }
         self.fading = false;
+        if alpha > 0.0 {
+            self.paint_tabs(ph, alpha);
+            if let Some(g) = &clip {
+                let layer = D2D1_LAYER_PARAMETERS {
+                    contentBounds: shape,
+                    geometricMask: std::mem::ManuallyDrop::new(g.cast().ok()),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+                    opacity: alpha,
+                    ..Default::default()
+                };
+                self.rt.PushLayer(&raw const layer, None);
+                drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
+            }
+            self.paint_content();
+            if clip.is_some() {
+                self.rt.PopLayer();
+            }
+        }
+        self.rt.PopAxisAlignedClip();
+        let _ = self.rt.EndDraw(None, None);
+        self.canvas.present(self.hwnd, self.spot.0 - w / 2, self.spot.1 + px(now.gap) - px(MARGIN), w, h);
+        // Un fundido a medias: se sigue pintando hasta que acabe.
+        if self.fading {
+            self.tick_on();
+        }
+    }
+
+    /// Lo que se ve con el notch cerrado: la cuenta atrás, la música o la
+    /// descarga y, crecido, el aviso.
+    unsafe fn paint_rest(&self, cx: f32, rest: Shape, h: f32, alpha: f32) {
+        let p = self.pen();
+        let small = alpha * (1.0 - self.swell / 0.4).max(0.0);
+        if small > 0.0 {
+            match () {
+                () if self.nook.focusing() => self.nook.paint_left(&p, cx, h, small),
+                () if !self.anchored() => self.paint_loading((cx, h / 2.0), h / 2.0, small * self.orbs[ORB_FILE]),
+                () if self.nook.on_air().0 => {
+                    // Mientras se ensancha, aún no cabe todo.
+                    let room = ((rest.w - notch::DOCK_EMPTY_W) / (notch::DOCK.w - notch::DOCK_EMPTY_W)).clamp(0.0, 1.0);
+                    self.nook.paint_dock(&p, (cx - rest.w / 2.0, cx + rest.w / 2.0), h, small * room);
+                }
+                () => {}
+            }
+        }
+        let big = alpha * notch::content_alpha(self.swell);
+        if let Some(t) = self.toast.as_ref().filter(|_| big > 0.0) {
+            self.paint_toast(t, cx, h, big);
+        }
+    }
+
+    /// Los círculos: la descarga y Claude, cada uno con su anillo.
+    unsafe fn paint_orbs(&self, cx: f32, now: Shape) {
+        let (p, out, r) = (self.pen(), self.orbs_out(), now.h / 2.0);
+        let told = notch::content_alpha(self.swell);
+        for (i, x) in now.orbs(cx, out).into_iter().enumerate().filter(|(i, _)| out[*i] > 0.01) {
+            p.body(rect(x - r, 0.0, x + r, now.h), r, BG);
+            let a = out[i] * out[i];
+            let own = self.toast.as_ref().filter(|t| t.file.is_some() == (i == ORB_FILE));
+            let calm = a * if own.is_some() { (1.0 - self.swell / 0.4).max(0.0) } else { 1.0 };
+            if calm > 0.0 && self.orbs[i] > 0.0 {
+                if i == ORB_FILE {
+                    self.paint_loading((x, r), r, calm);
+                } else {
+                    // Este anillo no gira: Claude puede tardar horas.
+                    let (part, c) = match self.claude {
+                        Status::Waiting => (1.0, AMBER),
+                        Status::Busy => (0.7, CORAL),
+                        Status::Idle => (1.0, GREEN),
+                    };
+                    p.ring((x, r), r * 0.6, 2.2, (0.0, part), (c, calm));
+                    p.spark((x, r), r * 0.33, CORAL, calm);
+                }
+            }
+            if let Some(t) = own.filter(|_| told > 0.0) {
+                let c = if t.asks { AMBER } else { GREEN };
+                p.ring((x, r), r * 0.55, 2.4, (0.0, 1.0), (c, a * told));
+                p.verdict((x, r), 1.4, t.asks, c, a * told);
+            }
+        }
+    }
+
+    /// Algo baja: la flecha y un arco que da vueltas (no se sabe cuánto falta).
+    unsafe fn paint_loading(&self, (x, y): (f32, f32), r: f32, a: f32) {
+        let turn = if reduced_motion() { 0.0 } else { self.born.elapsed().as_secs_f32() / 1.4 % 1.0 };
+        let p = self.pen();
+        p.ring((x, y), r * 0.6, 2.6, (turn, 0.72), (SKY, a));
+        p.down((x, y), 0.95 * r / 18.0, 0x00ff_ffff, a);
+    }
+
+    unsafe fn paint_toast(&self, t: &Alert, cx: f32, h: f32, a: f32) {
+        let p = self.pen();
+        let (l, r) = (cx - notch::TOAST.w / 2.0, cx + notch::TOAST.w / 2.0);
+        let y = h / 2.0;
+        let icon = D2D1_ROUNDED_RECT { rect: rect(l + 13.0, y - 17.0, l + 47.0, y + 17.0), radiusX: 10.0, radiusY: 10.0 };
+        if t.file.is_some() {
+            self.rt.FillRoundedRectangle(&raw const icon, p.ink(SKY, a));
+            p.down((l + 30.0, y), 1.35, 0x00ff_ffff, a);
+        } else {
+            self.rt.FillRoundedRectangle(&raw const icon, p.ink(CORAL, a));
+            p.spark((l + 30.0, y), 10.5, 0x00ff_ffff, a);
+        }
+        let line = |s: &str, f: &IDWriteTextFormat, y: f32, c: u32| nook::text(&p, s, f, rect(l + 58.0, y, r - 22.0, y + 20.0), c, a);
+        line(&t.title, &self.fmts.alert, y - 18.0, HI);
+        line(&t.line, &self.fmts.path, y + 1.0, MID);
+    }
+
+    /// Las pestañas salen de debajo de la píldora y vuelven a ella.
+    unsafe fn paint_tabs(&self, ph: f32, alpha: f32) {
+        let layer = D2D1_LAYER_PARAMETERS {
+            contentBounds: rect(-MARGIN, ph - 1.0, self.cur_w + MARGIN, ph + TABS_GAP + TABS_H + MARGIN),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+            maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+            opacity: alpha,
+            ..Default::default()
+        };
+        self.rt.PushLayer(&raw const layer, None);
+        let y = ph + TABS_GAP - (TABS_GAP + TABS_H) * (1.0 - alpha);
+        let (from, k) = self.turning();
+        nook::paint_tabs(&self.pen(), &self.nook, (self.cur_w / 2.0, y), (from, self.page_on, k), self.hover_tab, BG);
+        self.rt.PopLayer();
+    }
+
+    /// De qué pestaña se viene y cuánto lleva el cambio (1: hecho).
+    fn turning(&self) -> (Page, f32) {
+        self.turn.map_or((self.page_on, 1.0), |(t, from)| (from, notch::ease_out(t.elapsed().as_secs_f32() * 1000.0 / notch::PAGE_MS)))
+    }
+
+    /// Lo de dentro; al cambiar de pestaña entra desde el lado de la nueva.
+    unsafe fn paint_content(&mut self) {
+        let (from, k) = self.turning();
+        let side = if self.page_on.index() >= from.index() { 1.0 } else { -1.0 };
+        let mut base = Matrix3x2::default();
+        self.rt.GetTransform(&raw mut base);
+        if k < 1.0 {
+            let layer = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect(0.0, 0.0, self.cur_w, self.cur_h),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+                opacity: k,
+                ..Default::default()
+            };
+            self.rt.PushLayer(&raw const layer, None);
+        }
+        // Las páginas miden `W`; mientras cambia el ancho, van centradas.
+        let center = if self.page_on == Page::Search { 0.0 } else { (self.cur_w - W) / 2.0 };
+        self.rt.SetTransform(&Matrix3x2 { M31: base.M31 + center + side * notch::PAGE_SLIDE * (1.0 - k), ..base });
+        if self.page_on == Page::Search {
+            self.paint_search();
+        } else {
+            self.nook.paint(&self.pen(), &self.dw, self.page_on, self.caret_on);
+        }
+        self.rt.SetTransform(&raw const base);
+        if k < 1.0 {
+            self.rt.PopLayer();
+        }
+    }
+
+    unsafe fn paint_search(&mut self) {
         self.paint_field();
+        if self.strip() {
+            let t = self.born.elapsed().as_secs_f32();
+            // Transcribiendo no hay voz, pero la onda no se para.
+            let level = if self.voice_wait { self.level.max(0.18) } else { self.level };
+            self.pen().waves((PAD + 6.0, self.cur_w - PAD - 6.0), FIELD_H + STRIP_H / 2.0 - 6.0, 15.0, t, level);
+        }
         if self.ask.is_some() {
             self.paint_answer();
             self.paint_foot();
-            let _ = self.rt.EndDraw(None, None);
             return;
         }
         if !self.hits.is_empty() {
-            self.rt.FillRectangle(&rect(0.0, FIELD_H, self.cur_w, FIELD_H + 1.0), self.color(RULE));
+            self.rule(self.cur_w);
             let grid = self.grid();
             for i in self.top..(self.top + self.page()).min(self.hits.len()) {
                 if grid {
@@ -1920,84 +3015,125 @@ impl Ui {
         if !self.text.is_empty() {
             self.paint_foot();
         }
-        let _ = self.rt.EndDraw(None, None);
-        // Un fundido a medias: se sigue pintando hasta que acabe.
-        if self.fading {
-            self.tick_on();
+    }
+
+    fn pen(&self) -> Pen<'_> {
+        Pen { d2d: &self.d2d, rt: &self.rt, brush: &self.brush, round: &self.round }
+    }
+
+    /// La línea que separa la caja de lo de debajo.
+    unsafe fn rule(&self, w: f32) {
+        let y = self.body();
+        self.rt.FillRectangle(&rect(0.0, y, w, y + 1.0), self.color(RULE));
+    }
+
+    fn mood(&self) -> Mood {
+        if self.listening() {
+            Mood::Listening
+        } else if self.voice_wait || (self.ask.is_some() && self.ai_wait) {
+            Mood::Thinking
+        } else if self.voice_note.is_some() || (self.ask.is_none() && self.fresh && self.hits.is_empty() && !self.text.trim().is_empty()) {
+            Mood::Puzzled
+        } else {
+            Mood::Calm
         }
     }
 
-    /// La lupa, lo escrito con su cursor, y a la derecha el tamaño del índice.
+    /// El bocadillo de ancho `w`, con su pico hacia la cara.
+    unsafe fn bubble(&self, w: f32) {
+        let cy = FIELD_H / 2.0;
+        let r = rect(BUBBLE_X, cy - BUBBLE_H / 2.0, BUBBLE_X + w, cy + BUBBLE_H / 2.0);
+        let c = self.color(BUBBLE);
+        self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 15.0, radiusY: 15.0 }, c);
+        let Ok(path) = self.d2d.CreatePathGeometry() else { return };
+        let Ok(sink) = path.Open() else { return };
+        let p = |x: f32, y: f32| Vector2 { X: BUBBLE_X + x, Y: cy + y };
+        sink.BeginFigure(p(0.5, -5.5), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&[p(-7.0, 0.0), p(0.5, 5.5)]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        if sink.Close().is_ok() {
+            self.rt.FillGeometry(&path, c, None);
+        }
+    }
+
+    unsafe fn caret(&self, x: f32) {
+        let cy = FIELD_H / 2.0;
+        let r = rect(x, cy - 12.0, x + 1.5, cy + 12.0);
+        self.halo(r, 0.75);
+        self.rt.FillRectangle(&raw const r, self.color(accent()));
+    }
+
+    /// La cara, lo escrito en su bocadillo, el tamaño del índice y el botón.
     unsafe fn paint_field(&self) {
         let cy = FIELD_H / 2.0;
-        let (lx, ly, r) = (PAD + 11.0, cy - 2.0, 7.5);
-        let c = if self.text.is_empty() { LO } else { MID };
-        self.rt.DrawEllipse(
-            &D2D1_ELLIPSE { point: Vector2 { X: lx, Y: ly }, radiusX: r, radiusY: r },
-            self.color(c),
-            1.8,
-            None,
-        );
-        self.rt.DrawLine(Vector2 { X: lx + 5.4, Y: ly + 5.4 }, Vector2 { X: lx + 11.0, Y: ly + 11.0 }, self.color(c), 2.0, None);
-
-        let room = W - TEXT_X - PAD - 120.0;
-        let ty = cy - 14.0;
-        if self.rec.is_some() {
-            self.text_at("● Listening…", &self.fmts.query, TEXT_X, ty, room, accent());
-        } else if self.text.is_empty() {
-            let hint = match &self.ask {
-                Some((hit, _)) => format!("Ask about {}", &hit.path[hit.name_at..]),
-                None => "Search files and apps".to_string(),
-            };
-            self.text_at(&hint, &self.fmts.query, TEXT_X, ty, room, FAINT);
-            if self.caret_on {
-                let r = rect(TEXT_X, cy - 12.0, TEXT_X + 1.5, cy + 12.0);
-                self.halo(r, 0.75);
-                self.rt.FillRectangle(&raw const r, self.color(accent()));
-            }
-        } else {
-            let wide: Vec<u16> = self.text.encode_utf16().collect();
-            if let Ok(layout) = self.dw.CreateTextLayout(&wide, &self.fmts.query, 4000.0, 40.0) {
-                let pos = |byte: usize| -> f32 {
-                    let i = self.text[..byte].encode_utf16().count() as u32;
-                    let (mut x, mut y) = (0.0f32, 0.0f32);
-                    let mut m = DWRITE_HIT_TEST_METRICS::default();
-                    let _ = layout.HitTestTextPosition(i, false, &raw mut x, &raw mut y, &raw mut m);
-                    x
-                };
-                let caret_x = pos(self.caret);
-                let end_x = pos(self.text.len());
-                // Si no cabe, se desplaza para que el cursor siga a la vista.
-                let shift = (caret_x - room + 4.0).max(0.0);
-                self.rt.PushAxisAlignedClip(&rect(TEXT_X - 2.0, 0.0, TEXT_X + room, FIELD_H), D2D1_ANTIALIAS_MODE_ALIASED);
-                if self.all {
-                    let sel = rect(TEXT_X - shift, cy - 13.0, TEXT_X - shift + end_x + 1.0, cy + 13.0);
-                    self.brush.SetColor(&D2D1_COLOR_F { a: 0.35, ..rgb(accent()) });
-                    let sel_brush = self.brush.clone();
-                    self.rt.FillRectangle(&raw const sel, &sel_brush);
-                }
-                self.rt.DrawTextLayout(
-                    Vector2 { X: TEXT_X - shift, Y: ty },
-                    &layout,
-                    self.color(HI),
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-                if self.caret_on && !self.all {
-                    let x = TEXT_X - shift + caret_x;
-                    let r = rect(x, cy - 12.0, x + 1.5, cy + 12.0);
-                    self.halo(r, 0.75);
-                    self.rt.FillRectangle(&raw const r, self.color(accent()));
-                }
-                self.rt.PopAxisAlignedClip();
-            }
+        self.pen().face((PAD + 18.0, cy), self.mood(), self.level, HI);
+        let mut end = self.cur_w - PAD;
+        if let Some(at) = self.button() {
+            self.pen().button(at, self.listening(), self.hover_button, HI);
+            end = at.0 - BUTTON_R - 12.0;
         }
-        // Estado del índice, discreto.
+
+        // Estado del índice, discreto, entre el bocadillo y el botón.
+        let status = self.status();
+        let kept = if status.is_empty() { 0.0 } else { 170.0 };
+        if kept > 0.0 {
+            self.text_at(&status, &self.fmts.foot_r, end - 160.0, cy - 8.0, 160.0, LO);
+        }
+
+        let room = end - kept - BUBBLE_X - 2.0 * BUBBLE_PAD;
+        let (tx, ty) = (BUBBLE_X + BUBBLE_PAD, cy - 14.0);
+        let hint = if self.listening() {
+            Some("Listening…".to_string())
+        } else if self.voice_wait {
+            Some("Got it, one moment…".to_string())
+        } else if !self.text.is_empty() {
+            None
+        } else if let Some((hit, _)) = &self.ask {
+            Some(format!("Ask about {}", &hit.path[hit.name_at..]))
+        } else {
+            Some("Search files and apps".to_string())
+        };
+        let shown: Vec<u16> = hint.as_deref().unwrap_or(&self.text).encode_utf16().collect();
+        let Ok(layout) = self.dw.CreateTextLayout(&shown, &self.fmts.query, 4000.0, 40.0) else { return };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = layout.GetMetrics(&raw mut m);
+        let wide = m.widthIncludingTrailingWhitespace;
+        self.bubble((wide + 3.0).min(room) + 2.0 * BUBBLE_PAD);
+        // Si no cabe, se desplaza para que el cursor siga a la vista.
+        let caret_x = if hint.is_some() {
+            0.0
+        } else {
+            let i = self.text[..self.caret].encode_utf16().count() as u32;
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            let _ = layout.HitTestTextPosition(i, false, &raw mut x, &raw mut y, &raw mut m);
+            x
+        };
+        let x = tx - (caret_x - room + 4.0).max(0.0);
+        self.rt.PushAxisAlignedClip(&rect(tx - 2.0, 0.0, tx + room + 2.0, FIELD_H), D2D1_ANTIALIAS_MODE_ALIASED);
+        let all = self.all && hint.is_none();
+        if all {
+            self.brush.SetColor(&D2D1_COLOR_F { a: 0.35, ..rgb(accent()) });
+            self.rt.FillRectangle(&rect(x, cy - 13.0, x + wide + 1.0, cy + 13.0), &self.brush);
+        }
+        let quiet = hint.is_some() && !self.listening();
+        self.rt.DrawTextLayout(Vector2 { X: x, Y: ty }, &layout, self.color(if quiet { LO } else { HI }), D2D1_DRAW_TEXT_OPTIONS_NONE);
+        if self.caret_on && !all && !self.listening() && !self.voice_wait {
+            self.caret(x + caret_x);
+        }
+        self.rt.PopAxisAlignedClip();
+    }
+
+    fn status(&self) -> String {
         let n = self.engine.len();
-        let status = if let Some((hit, _)) = &self.ask {
-            let name = &hit.path[hit.name_at..];
-            if self.text.is_empty() { String::new() } else { name.to_string() }
-        } else if self.engine.scanning.load(std::sync::atomic::Ordering::Relaxed) && n == 0 {
-            format!("Indexing… {}", thousands(self.engine.counted.load(std::sync::atomic::Ordering::Relaxed) as usize))
+        if self.listening() || self.voice_wait {
+            String::new()
+        } else if let Some((note, _)) = self.voice_note.filter(|_| self.text.is_empty()) {
+            note.to_string()
+        } else if let Some((hit, _)) = &self.ask {
+            if self.text.is_empty() { String::new() } else { hit.path[hit.name_at..].to_string() }
+        } else if self.engine.scanning.load(Ordering::Relaxed) && n == 0 {
+            format!("Indexing… {}", thousands(self.engine.counted.load(Ordering::Relaxed) as usize))
         } else if self.text.is_empty() {
             match self.ai.as_ref().map(|a| a.hub.indexed()).filter(|&k| k > 0) {
                 Some(k) => format!("{} items · AI {}", thousands(n), thousands(k)),
@@ -2005,8 +3141,7 @@ impl Ui {
             }
         } else {
             String::new()
-        };
-        self.text_at(&status, &self.fmts.foot_r, self.cur_w - PAD - 160.0, cy - 8.0, 160.0, FAINT);
+        }
     }
 
     unsafe fn paint_row(&mut self, i: usize) {
@@ -2139,7 +3274,7 @@ impl Ui {
     /// El panel de la derecha: la vista previa grande y los datos del archivo.
     unsafe fn paint_panel(&mut self) {
         let x0 = W;
-        let top = FIELD_H + 1.0;
+        let top = self.body() + 1.0;
         let bottom = self.height() - if self.text.is_empty() { 0.0 } else { FOOT_H };
         self.rt.FillRectangle(&rect(x0, top, x0 + 1.0, bottom), self.color(RULE));
         let Some(hit) = self.selected().cloned().filter(|h| !h.dir && thumbs::has_preview(&h.path)) else { return };
@@ -2205,9 +3340,9 @@ impl Ui {
     /// La respuesta sobre el archivo, en varias líneas bajo la caja.
     unsafe fn paint_answer(&self) {
         let Some(text) = &self.answer else { return };
-        self.rt.FillRectangle(&rect(0.0, FIELD_H, W, FIELD_H + 1.0), self.color(RULE));
+        self.rule(W);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = FIELD_H + 1.0 + PAD * 0.8;
+        let top = self.body() + 1.0 + PAD * 0.8;
         self.rt.DrawText(
             &wide,
             &self.fmts.answer,
@@ -2280,7 +3415,9 @@ impl Ui {
             lx = c.right + 10.0;
         }
         self.text_at(&format!("{left}{ai}{}", self.voice_foot()), &self.fmts.foot, lx, y, 300.0, LO);
-        if !self.hits.is_empty() {
+        if let Some((secs, _)) = self.typed_timer() {
+            self.text_at(&format!("↵ Start a {} timer", voice::spoken(secs)), &self.fmts.foot_r, fw - PAD - 340.0, y, 340.0, HI);
+        } else if !self.hits.is_empty() {
             let hint = if self.grid() {
                 "↵ Open    Ctrl ↵ Show in folder    Ctrl I All files"
             } else if self.selected().is_some_and(|h| self.askable(h)) {
@@ -2358,6 +3495,34 @@ fn fade(born: Option<Instant>) -> f32 {
 }
 
 /// "Reducir movimiento" (animaciones de Windows apagadas).
+/// Líneas de puntas redondas.
+unsafe fn round_stroke(d2d: &ID2D1Factory) -> Option<ID2D1StrokeStyle> {
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        ..Default::default()
+    };
+    d2d.CreateStrokeStyle(&raw const props, None).ok()
+}
+
+/// Enseña el archivo en el Explorador, seleccionado.
+unsafe fn reveal(path: &HSTRING) {
+    let pidl = ILCreateFromPathW(path);
+    if !pidl.is_null() {
+        let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+        ILFree(Some(pidl));
+    }
+}
+
+/// Lo que dura un paso de los suavizados (s): están ajustados a 60 Hz.
+const STEP: f32 = 1.0 / 60.0;
+
+/// La parte `k` que se acerca en un paso, para `steps` pasos.
+fn eased(k: f32, steps: f32) -> f32 {
+    1.0 - (1.0 - k).powf(steps)
+}
+
 fn reduced_motion() -> bool {
     let mut on = BOOL(1);
     // SAFETY: `on` es local y del tamaño que pide la acción.

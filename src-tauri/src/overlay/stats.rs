@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -30,7 +31,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows_numerics::Vector2;
 
 use super::dock::{self, WM_DOCK};
-use super::{fullscreen_busy, left_offset, raise, reg_dword, rgba, rrect, taskbar, text_width, tray_left, with_state, ADVANCED};
+use super::{embed, fullscreen_busy, left_offset, raise, reg_dword, rgba, rrect, taskbar, text_width, tray_left, with_state};
+use super::{ADVANCED, IN_BAR};
 use super::{Gfx, Surface, Theme};
 use crate::search::fixed_drives;
 use crate::settings::Meters;
@@ -38,9 +40,11 @@ use crate::settings::Meters;
 const T_SAMPLE: usize = 1;
 /// Un clic en la RAM espera a ver si es doble.
 const T_CLICK: usize = 2;
-/// Fotogramas del barrido de la limpieza, solo mientras dura.
+/// Fotogramas de la entrada y del barrido de la limpieza, solo mientras duran.
 const T_SWEEP: usize = 3;
 const FRAME: u32 = 16;
+/// Lo que tardan en salir las pastillas, con los anillos llenándose (s).
+const INTRO: f32 = 0.7;
 /// Lo que dura el barrido entero (s).
 const SWEEP: f32 = 2.6;
 /// Cuándo (0-1) acaba de pasar la luz: ahí se lee la RAM que queda.
@@ -53,9 +57,12 @@ const BUSY: u32 = 5000;
 
 /// Lecturas en la gráfica (con `EVERY`, los últimos 48 s).
 const HISTORY: usize = 24;
-/// Desde este % de RAM el anillo avisa en naranja.
+/// Desde este % de RAM el anillo avisa en ámbar.
 const HIGH: u32 = 80;
-const WARN: u32 = 0x00ff_8a3d;
+pub(super) const WARN: u32 = 0x00ff_8a3d;
+/// El aviso de los medidores, en barra oscura y en clara. Lo demás no lleva
+/// color: así, si algo lo tiene, es que hay que mirarlo.
+const AMBER: [u32; 2] = [0x00ff_c069, 0x00b3_6200];
 /// Y desde este % de disco ocupado.
 const FULL: u32 = 90;
 /// El disco cambia despacio: se mira una de cada tantas lecturas (30 s).
@@ -63,12 +70,14 @@ const DISK_EVERY: u32 = 15;
 
 // Medidas a escala 100 %.
 const PILL_H: f32 = 34.0;
+/// Esquinas como las de los botones de la barra.
+const PILL_R: f32 = 8.0;
 const CPU_W: f32 = 132.0;
 const RAM_W: f32 = 134.0;
 const DISK_W: f32 = 128.0;
-/// La de los otros discos es redonda.
+/// La de los otros discos es cuadrada.
 const OTHERS_W: f32 = PILL_H;
-/// Anillos que caben en ella.
+/// Columnas que caben en ella.
 const RINGS: usize = 3;
 const GAP: f32 = 6.0;
 const MARGIN: f32 = 8.0;
@@ -190,7 +199,7 @@ impl Shown {
         let mut all: Spots = self.pills().collect();
         let widths: Vec<f32> = all.iter().map(|p| p.2).collect();
         let (l, r) = dock::split(&widths, GAP, left.1 - left.0, right.1 - right.0);
-        all.drain(l..widths.len() - r);
+        all.truncate(l + r);
         let mut x = left.0;
         for p in &mut all[..l] {
             p.1 = x;
@@ -298,6 +307,14 @@ struct Look {
     pos: (i32, i32),
 }
 
+const CLASS: PCWSTR = w!("MusicRGStats");
+
+/// La ventana, escondida y aún fuera de la barra.
+unsafe fn window(hinst: HINSTANCE) -> Option<HWND> {
+    let title = w!("RG Tools - CPU, RAM and disks");
+    CreateWindowExW(IN_BAR, CLASS, title, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst), None).ok()
+}
+
 pub(super) struct Stats {
     surf: Surface,
     shown: Shown,
@@ -321,24 +338,37 @@ pub(super) struct Stats {
     screen_off: bool,
     locked: bool,
     sweep: Option<Sweep>,
+    /// Están saliendo: desde cuándo.
+    born: Option<Instant>,
 }
 
 impl Stats {
     /// Crea la ventana, escondida y sin temporizador.
     pub(super) unsafe fn new(hinst: HINSTANCE, gfx: &Gfx) -> Option<Self> {
-        let class = w!("MusicRGStats");
         RegisterClassW(&WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
-            lpszClassName: class,
+            lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
             ..Default::default()
         });
-        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-        let title = w!("RG Tools - CPU, RAM and disks");
-        let hwnd = CreateWindowExW(ex, class, title, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst), None).ok()?;
-        Self::on(hwnd, gfx)
+        Self::on(window(hinst)?, gfx)
+    }
+
+    /// Hay otra barra de tareas: la ventana murió con la anterior.
+    pub(super) unsafe fn bar_reborn(&mut self, gfx: &Gfx, theme: &Theme, widget: bool) {
+        if IsWindow(Some(self.surf.hwnd)).as_bool() {
+            return;
+        }
+        let Some(h) = GetModuleHandleW(None).ok().and_then(|i| window(i.into())) else { return };
+        self.surf.hwnd = h;
+        self.owner = HWND::default();
+        (self.look, self.sweep, self.born) = (None, None, None);
+        if self.listening {
+            self.listen();
+        }
+        self.wake(gfx, theme, widget);
     }
 
     unsafe fn on(hwnd: HWND, gfx: &Gfx) -> Option<Self> {
@@ -360,6 +390,7 @@ impl Stats {
             screen_off: false,
             locked: false,
             sweep: None,
+            born: None,
         })
     }
 
@@ -369,18 +400,18 @@ impl Stats {
         }
         self.shown = shown;
         if !shown.none() && !self.listening {
-            // Avisos de pantalla apagada y de sesión bloqueada, para no
-            // trabajar cuando nadie mira. Duran lo que la ventana.
             self.listening = true;
-            let h = self.surf.hwnd;
-            let _ = RegisterPowerSettingNotification(
-                HANDLE(h.0),
-                &GUID_CONSOLE_DISPLAY_STATE,
-                DEVICE_NOTIFY_WINDOW_HANDLE,
-            );
-            let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
+            self.listen();
         }
         self.wake(gfx, theme, widget);
+    }
+
+    /// Avisos de pantalla apagada y de sesión bloqueada, para no trabajar cuando
+    /// nadie mira. Duran lo que la ventana.
+    unsafe fn listen(&self) {
+        let h = self.surf.hwnd;
+        let _ = RegisterPowerSettingNotification(HANDLE(h.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
     }
 
     /// Arranca o para, según haya algo que enseñar y alguien delante.
@@ -406,7 +437,16 @@ impl Stats {
         SetTimer(Some(self.surf.hwnd), T_SWEEP, FRAME, None);
     }
 
-    /// Un fotograma del barrido.
+    /// Cuánto han salido (0-1): frena al llegar.
+    fn grown(&self) -> f32 {
+        self.born.map_or(1.0, |t| 1.0 - (1.0 - (t.elapsed().as_secs_f32() / INTRO).min(1.0)).powi(3))
+    }
+
+    unsafe fn present(&self) {
+        self.surf.present(self.pos.0, self.pos.1, (self.grown() * 1.6).min(1.0));
+    }
+
+    /// Un fotograma de la entrada o del barrido.
     unsafe fn sweep_frame(&mut self, gfx: &Gfx, theme: &Theme) {
         let hidden = self.look.is_none();
         if let Some(sw) = &mut self.sweep {
@@ -419,12 +459,13 @@ impl Stats {
                 self.sweep = None;
             }
         }
-        if self.sweep.is_none() {
+        self.born.take_if(|t| hidden || t.elapsed().as_secs_f32() >= INTRO);
+        if self.sweep.is_none() && self.born.is_none() {
             let _ = KillTimer(Some(self.surf.hwnd), T_SWEEP);
         }
         if !hidden {
             self.draw(gfx, theme);
-            self.surf.present(self.pos.0, self.pos.1, 1.0);
+            self.present();
             self.look = Some(self.now(theme));
         }
     }
@@ -441,8 +482,8 @@ impl Stats {
         let (every, slack) = if free { (EVERY, SLACK) } else { (BUSY, SLACK) };
         SetCoalescableTimer(Some(self.surf.hwnd), T_SAMPLE, every, None, slack);
         if !free {
+            // No se esconden: van con la barra, y si algo la tapa, las tapa.
             self.before = None;
-            self.hide();
             return;
         }
         if self.shown.meters.cpu() {
@@ -487,7 +528,11 @@ impl Stats {
 
     unsafe fn show(&mut self, gfx: &Gfx, theme: &Theme, widget: bool) {
         let shown = self.visible();
-        let Some(tb) = taskbar().filter(|_| !shown.none()) else { return self.hide() };
+        if shown.none() {
+            return self.hide();
+        }
+        // Barra oculta automáticamente: se van y vuelven con ella.
+        let Some(tb) = taskbar() else { return };
         let s = tb.scale;
         self.scale = s;
         // Con los iconos a la izquierda, el widget de música ya está junto al
@@ -515,20 +560,27 @@ impl Stats {
             p.1 -= x / s;
         }
         self.surf.resize(((last.1 + last.2) * s - x).ceil() as i32, tb.rect.bottom - tb.rect.top);
-        self.pos = (tb.rect.left + x as i32, tb.rect.top);
+        self.pos = (x as i32, 0);
         if self.owner != tb.hwnd {
-            SetWindowLongPtrW(self.surf.hwnd, GWLP_HWNDPARENT, tb.hwnd.0 as isize);
+            if !embed(self.surf.hwnd, tb.hwnd) {
+                return self.hide();
+            }
             self.owner = tb.hwnd;
+            self.look = None;
         }
         let look = self.now(theme);
         if self.look.as_ref() != Some(&look) {
+            if self.look.is_none() && animations() {
+                self.born = Some(Instant::now());
+                SetTimer(Some(self.surf.hwnd), T_SWEEP, FRAME, None);
+            }
             self.draw(gfx, theme);
-            self.surf.present(self.pos.0, self.pos.1, 1.0);
+            self.present();
             if self.look.replace(look).is_none() {
                 let _ = ShowWindow(self.surf.hwnd, SW_SHOWNOACTIVATE);
             }
         }
-        raise(self.surf.hwnd, tb.hwnd);
+        raise(self.surf.hwnd);
     }
 
     fn now(&self, theme: &Theme) -> Look {
@@ -557,23 +609,20 @@ impl Stats {
             match pill {
                 Pill::Cpu => self.draw_cpu(gfx, theme, x),
                 Pill::Ram => self.draw_ram(gfx, theme, x),
-                Pill::Others => self.draw_others(gfx, theme, x),
+                Pill::Others => self.draw_others(theme, x),
                 Pill::Disk => self.draw_disk(gfx, theme, x),
             }
         }
         let _ = rt.EndDraw(None, None);
     }
 
-    /// Fondo de una pastilla. Devuelve el centro vertical.
+    /// Fondo de una pastilla: apenas un tono sobre la barra, sin borde. Devuelve
+    /// el centro vertical.
     unsafe fn pill(&self, theme: &Theme, x: f32, w: f32) -> f32 {
         let s = self.scale;
         let cy = self.surf.h as f32 / 2.0;
         let r = PILL_H * s / 2.0;
-        let edge = rrect(x + 0.5, cy - r + 0.5, x + w * s - 0.5, cy + r - 0.5, r - 0.5);
-        self.surf.fill(&edge, rgba(theme.fg(), 0.09));
-        let line = rgba(theme.fg(), 0.12);
-        self.surf.brush.SetColor(&raw const line);
-        self.surf.rt.DrawRoundedRectangle(&raw const edge, &self.surf.brush, 1.0, None);
+        self.surf.fill(&rrect(x, cy - r, x + w * s, cy + r, PILL_R * s), rgba(theme.fg(), 0.06));
         cy
     }
 
@@ -609,7 +658,8 @@ impl Stats {
                 Y: cy + (0.5 - v.clamp(0.0, 1.0)) * SPARK_H * s,
             })
             .collect();
-        self.stroke(gfx, &pts, 1.5, theme.accent);
+        self.area(gfx, &pts, cy + SPARK_H / 2.0 * s, rgba(theme.fg(), 0.1));
+        self.stroke(gfx, &pts, 1.4, rgba(theme.fg(), 0.75));
     }
 
     unsafe fn draw_ram(&self, gfx: &Gfx, theme: &Theme, x: f32) {
@@ -707,28 +757,31 @@ impl Stats {
         self.label(gfx, "free", false, end + 5.0 * s, cy, rgba(theme.fg(), 0.65));
     }
 
-    /// Un anillo por disco, el primero por fuera, cada uno en un tono vecino
-    /// del acento.
-    unsafe fn draw_others(&self, gfx: &Gfx, theme: &Theme, x: f32) {
+    /// Una columna por disco, tan alta como lleno está.
+    unsafe fn draw_others(&self, theme: &Theme, x: f32) {
+        let s = self.scale;
         let cy = self.pill(theme, x, OTHERS_W);
-        let cx = x + OTHERS_W / 2.0 * self.scale;
-        for (i, used) in self.others.iter().enumerate() {
-            let c = rgba(crate::art::kin(hex(theme.accent), i), 1.0);
-            self.arc_of(gfx, theme, (cx, cy, 11.5 - 3.8 * i as f32), *used, c);
+        let (w, gap, h) = (4.0 * s, 3.0 * s, 16.0 * s);
+        let n = self.others.len() as f32;
+        let mut l = x + (OTHERS_W * s - n * w - (n - 1.0) * gap) / 2.0;
+        for used in &self.others {
+            let col = |top: f32| rrect(l, top, l + w, cy + h / 2.0, w / 2.0);
+            self.surf.fill(&col(cy - h / 2.0), rgba(theme.fg(), 0.16));
+            let part = (*used as f32 / 100.0 * self.grown() * h).max(w);
+            self.surf.fill(&col(cy + h / 2.0 - part), tone(theme, *used, FULL));
+            l += w + gap;
         }
     }
 
-    /// Anillo con `pct` lleno y radio `r` (a escala 100 %); desde `warn`, en
-    /// naranja.
-    unsafe fn ring(&self, gfx: &Gfx, theme: &Theme, (cx, cy, r): (f32, f32, f32), pct: u32, warn: u32) {
-        let c = if pct >= warn { rgba(WARN, 1.0) } else { theme.accent };
-        self.arc_of(gfx, theme, (cx, cy, r), pct, c);
+    /// Anillo con `pct` lleno y radio `r` (a escala 100 %).
+    unsafe fn ring(&self, gfx: &Gfx, theme: &Theme, at: (f32, f32, f32), pct: u32, warn: u32) {
+        self.arc_of(gfx, theme, at, pct, tone(theme, pct, warn));
     }
 
     unsafe fn arc_of(&self, gfx: &Gfx, theme: &Theme, (cx, cy, r): (f32, f32, f32), pct: u32, c: D2D1_COLOR_F) {
         let r = r * self.scale;
-        self.stroke(gfx, &arc(cx, cy, r, 1.0), 2.4, rgba(theme.fg(), 0.15));
-        self.stroke(gfx, &arc(cx, cy, r, pct as f32 / 100.0), 2.4, c);
+        self.stroke(gfx, &arc(cx, cy, r, 1.0), 2.2, rgba(theme.fg(), 0.14));
+        self.stroke(gfx, &arc(cx, cy, r, pct as f32 / 100.0 * self.grown()), 2.2, c);
     }
 
     /// Caja de `2w` × `2h` (a escala 100 %) sin relleno.
@@ -755,7 +808,22 @@ impl Stats {
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         if sink.Close().is_ok() {
             self.surf.brush.SetColor(&raw const c);
-            self.surf.rt.DrawGeometry(&path, &self.surf.brush, w * self.scale, None);
+            self.surf.rt.DrawGeometry(&path, &self.surf.brush, w * self.scale, &gfx.round);
+        }
+    }
+
+    /// Relleno entre la línea `pts` y `bottom`.
+    unsafe fn area(&self, gfx: &Gfx, pts: &[Vector2], bottom: f32, c: D2D1_COLOR_F) {
+        let [first, .., last] = pts else { return };
+        let Ok(path) = gfx.d2d.CreatePathGeometry() else { return };
+        let Ok(sink) = path.Open() else { return };
+        sink.BeginFigure(Vector2 { X: first.X, Y: bottom }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(pts);
+        sink.AddLine(Vector2 { X: last.X, Y: bottom });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        if sink.Close().is_ok() {
+            self.surf.brush.SetColor(&raw const c);
+            self.surf.rt.FillGeometry(&path, &self.surf.brush, None);
         }
     }
 
@@ -784,10 +852,9 @@ impl Stats {
     }
 }
 
-/// 0xRRGGBB de un color de Direct2D.
-fn hex(c: D2D1_COLOR_F) -> u32 {
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-    q(c.r) << 16 | q(c.g) << 8 | q(c.b)
+/// El color de un nivel: el del texto y, desde `warn`, ámbar.
+fn tone(theme: &Theme, pct: u32, warn: u32) -> D2D1_COLOR_F {
+    if pct >= warn { rgba(AMBER[usize::from(theme.light)], 1.0) } else { rgba(theme.fg(), 0.85) }
 }
 
 /// Arco desde arriba, en el sentido del reloj; `part` = 1 es la vuelta entera.
@@ -824,7 +891,7 @@ fn ram_click(m: u32, double: bool) -> RamClick {
 }
 
 /// Abre un programa o una carpeta, en otro hilo: puede tardar.
-fn open(what: String) {
+pub(super) fn open(what: String) {
     let _ = std::thread::Builder::new().name("rg-open".into()).spawn(move || {
         let what = HSTRING::from(what);
         // SAFETY: `what` vive toda la llamada; el resto de punteros, nulos.
@@ -1065,6 +1132,16 @@ mod tests {
                     std::fs::write(std::path::Path::new(&dir).join(name), &buf).unwrap();
                 }
             }
+        }
+    }
+
+    /// Color solo para avisar.
+    #[test]
+    fn only_a_warning_has_colour() {
+        for light in [false, true] {
+            let t = Theme::with(light);
+            let grey = |c: D2D1_COLOR_F| c.r.to_bits() == c.g.to_bits() && c.g.to_bits() == c.b.to_bits();
+            assert!(grey(tone(&t, HIGH - 1, HIGH)) && !grey(tone(&t, HIGH, HIGH)));
         }
     }
 

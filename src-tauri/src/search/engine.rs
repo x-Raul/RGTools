@@ -119,6 +119,7 @@ pub struct Engine {
 
 /// El índice solo existe mientras se busca: `rg-search-index` lo carga al
 /// despertar y, al dormir, lo suelta y acaba.
+#[allow(clippy::struct_excessive_bools)] // Cada uno es un hecho aparte.
 #[derive(Default)]
 struct Life {
     /// Se quiere despierto.
@@ -127,6 +128,8 @@ struct Life {
     running: bool,
     /// La caché ya está leída (o no había).
     loaded: bool,
+    /// Ya se ha buscado algo desde que despertó.
+    asked: bool,
 }
 
 #[derive(Default)]
@@ -166,6 +169,9 @@ impl Engine {
 
     fn run_query(&self, q: &super::index::Query, limit: usize) -> Vec<super::index::Hit> {
         self.wait_loaded();
+        if !std::mem::replace(&mut lock(&self.life.0).asked, true) {
+            self.life.1.notify_all();
+        }
         let ix = self.index.read().map_or_default(|i| Arc::clone(&i));
         let d = lock(&self.delta);
         // Con discos quitados, se piden de más: los suyos se descartan.
@@ -181,8 +187,8 @@ impl Engine {
         hits
     }
 
-    /// Se abrió el buscador: carga la caché, vigila los discos y los repasa,
-    /// todo en segundo plano. Si ya estaba despierto no hace nada.
+    /// Se abrió el buscador: carga la caché y, a la primera búsqueda, vigila
+    /// los discos y los repasa, todo en segundo plano. Si ya estaba despierto no hace nada.
     pub fn wake(self: &Arc<Self>) {
         let mut l = lock(&self.life.0);
         l.wanted = true;
@@ -190,6 +196,7 @@ impl Engine {
             return;
         }
         l.loaded = false;
+        l.asked = false;
         let me = Arc::clone(self);
         l.running = std::thread::Builder::new().name("rg-search-index".into()).spawn(move || me.run()).is_ok();
     }
@@ -209,6 +216,15 @@ impl Engine {
         while l.running && !l.loaded && t.elapsed() < LOAD_MAX {
             l = self.life.1.wait_timeout(l, LOAD_MAX).map_or_else(|e| e.into_inner().0, |r| r.0);
         }
+    }
+
+    /// Espera a la primera búsqueda. `false`: hay que dormir sin que la hubiera.
+    fn wait_asked(&self) -> bool {
+        let mut l = lock(&self.life.0);
+        while l.wanted && !l.asked {
+            l = self.life.1.wait(l).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        l.asked
     }
 
     /// Espera `max` o a que se pida dormir. `false`: hay que dormir.
@@ -247,6 +263,14 @@ impl Engine {
         }
         lock(&self.life.0).loaded = true;
         self.life.1.notify_all();
+        // El notch se abre también para la música, el temporizador o el
+        // calendario: recorrer los discos (medio minuto de CPU) se deja para
+        // cuando se busque algo. Sin caché, ya: no habría qué enseñar.
+        while had_cache && !self.wait_asked() {
+            if self.doze() {
+                return;
+            }
+        }
         // Dormido no se vigila nada: lo que cambió entretanto lo recoge este
         // repaso. Los vigilantes, antes, para no perder lo que cambie durante él.
         RESCAN_NOW.store(false, Ordering::Relaxed);
@@ -645,7 +669,7 @@ mod life_tests {
         let root = raw.push("C:", NONE, true, 0);
         raw.push("factura luz.pdf", root, false, 1);
         e.swap(raw.finish());
-        *lock(&e.life.0) = Life { wanted: true, running: true, loaded: true };
+        *lock(&e.life.0) = Life { wanted: true, running: true, loaded: true, asked: false };
         e
     }
 
@@ -668,6 +692,21 @@ mod life_tests {
         e.wake();
         assert!(!e.doze());
         assert_eq!(e.len(), 2);
+    }
+
+    #[test]
+    fn disks_wait_for_the_first_search() {
+        let e = loaded();
+        let other = Arc::clone(&e);
+        let t = std::thread::spawn(move || other.wait_asked());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!t.is_finished(), "just opening the notch scans nothing");
+        e.search("factura", 5);
+        assert!(t.join().unwrap_or(false));
+        // Y si se cierra sin buscar, se duerme sin más.
+        let e = loaded();
+        e.sleep();
+        assert!(!e.wait_asked());
     }
 
     #[test]

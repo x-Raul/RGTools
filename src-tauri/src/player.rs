@@ -146,6 +146,7 @@ fn unload(app: &AppHandle) {
 /// Lo que dependía de la página abierta deja de valer.
 fn forget(app: &AppHandle) {
     crate::audio::BROWSER_PID.store(0, Ordering::Relaxed);
+    crate::discord::clear();
     lock(&app.state::<crate::tray::Pins>().state).live = false;
 }
 

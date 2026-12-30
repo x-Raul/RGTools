@@ -4,6 +4,7 @@
 //!   MusicRG no está sonando, lo que suene en otra app (ver media.rs).
 //! - Aviso de Bloq Mayús activado / desactivado.
 //! - Medidores de CPU, RAM y discos (ver `stats`).
+//! - La papelera en el escritorio (ver `bin`).
 //!
 //! Todo vive en un hilo propio con su bucle de mensajes Win32 y Direct2D por
 //! software sobre ventanas *layered*: sin otro WebView, sin GPU y sin
@@ -15,6 +16,8 @@
 //! hilo `rg-overlay` (COM iniciado allí), con los handles y objetos COM que
 //! posee `State`, que viven tanto como el bucle de mensajes.
 
+mod bin;
+pub use bin::size_text;
 mod dock;
 mod stats;
 
@@ -33,6 +36,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -71,6 +75,8 @@ pub enum Action {
     /// Ctrl + rueda cambió el estilo del widget: hay que guardarlo y avisar
     /// a la bandeja, a los ajustes y a la página.
     Style(WidgetStyle),
+    /// Se ha arrastrado la papelera del escritorio hasta (x, y).
+    BinMoved(i32, i32),
 }
 
 enum Cmd {
@@ -84,6 +90,7 @@ enum Cmd {
     Art(String, Vec<u8>, u32),
     Style(WidgetStyle),
     Meters(stats::Shown),
+    Bin(bool),
     Accent,
     /// Volumen de Windows tras girar la rueda (0-1), para enseñarlo.
     Volume(f32),
@@ -92,6 +99,9 @@ enum Cmd {
 }
 
 struct Shared {
+    /// La ventana que recibe los avisos (`WM_RG` y los que Windows manda a
+    /// todas). No es el widget: ese va dentro de la barra y muere con ella.
+    bus: AtomicIsize,
     widget: AtomicIsize,
     inbox: Mutex<Vec<Cmd>>,
 }
@@ -118,7 +128,7 @@ pub struct Overlay;
 #[allow(clippy::unused_self)]
 impl Overlay {
     pub fn spawn(widget: bool, caps: bool, others: bool, on_click: impl Fn(Action) + Send + 'static) -> Self {
-        let _ = SHARED.set(Shared { widget: AtomicIsize::new(0), inbox: Mutex::new(Vec::new()) });
+        let _ = SHARED.set(Shared { bus: AtomicIsize::new(0), widget: AtomicIsize::new(0), inbox: Mutex::new(Vec::new()) });
         let _ = std::thread::Builder::new()
             .name("rg-overlay".into())
             // SAFETY: este hilo nuevo es el hilo `rg-overlay`; `thread_main`
@@ -154,6 +164,10 @@ impl Overlay {
     pub fn set_meters(&self, meters: Meters, disk: bool, others: bool) {
         post(Cmd::Meters(stats::Shown { meters, disk, others }));
     }
+    /// La papelera, en el escritorio.
+    pub fn set_bin(&self, on: bool) {
+        post(Cmd::Bin(on));
+    }
     /// Mostrar también lo que suena en otras apps cuando MusicRG está parada.
     pub fn set_others(&self, on: bool) {
         post(Cmd::Others(on));
@@ -173,7 +187,7 @@ pub fn external(np: NowPlaying) {
 fn post(cmd: Cmd) {
     let Some(sh) = SHARED.get() else { return };
     lock(&sh.inbox).push(cmd);
-    let h = sh.widget.load(Ordering::Acquire);
+    let h = sh.bus.load(Ordering::Acquire);
     if h != 0 {
         // SAFETY: `PostMessageW` admite cualquier handle (si la ventana ya no
         // existe, solo falla) y no lleva punteros en los parámetros.
@@ -189,28 +203,35 @@ thread_local! {
     static ON_CLICK: RefCell<Option<OnClick>> = const { RefCell::new(None) };
 }
 
+const CLASS: PCWSTR = w!("MusicRGOverlay");
+/// Estilo de lo que va dentro de la barra de tareas. Sin avisar de los clics al
+/// Explorador: no tiene que enterarse ni esperar.
+const IN_BAR: WINDOW_EX_STYLE =
+    WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_NOPARENTNOTIFY.0);
+
+/// La ventana del widget, escondida y aún fuera de la barra.
+unsafe fn widget_window() -> Option<HWND> {
+    let hinst = GetModuleHandleW(None).ok()?;
+    let title = w!("RG Tools - now playing");
+    CreateWindowExW(IN_BAR, CLASS, title, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None).ok()
+}
+
 /// # Safety
 /// Solo desde el hilo propio que lanza `Overlay::spawn`.
 unsafe fn thread_main(widget_on: bool, caps_on: bool, others_on: bool, on_click: Box<dyn Fn(Action) + Send>) {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let Ok(hinst) = GetModuleHandleW(None) else { return };
-    let class = w!("MusicRGOverlay");
     RegisterClassW(&WNDCLASSW {
         lpfnWndProc: Some(wndproc),
         hInstance: hinst.into(),
-        lpszClassName: class,
+        lpszClassName: CLASS,
         hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
         ..Default::default()
     });
-    let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-    let make = |ex, title: PCWSTR| {
-        CreateWindowExW(ex, class, title, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)
-    };
-    let (Ok(wh), Ok(oh)) =
-        (make(ex, w!("RG Tools - now playing")), make(ex | WS_EX_TRANSPARENT, w!("RG Tools - Caps Lock")))
-    else {
-        return;
-    };
+    let ex = IN_BAR | WS_EX_TRANSPARENT | WS_EX_TOPMOST;
+    let caps = w!("RG Tools - Caps Lock");
+    let oh = CreateWindowExW(ex, CLASS, caps, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None);
+    let (Some(wh), Ok(oh)) = (widget_window(), oh) else { return };
     let Some(gfx) = Gfx::new() else { return };
     let (Some(widget), Some(osd)) = (Widget::new(wh, &gfx), Osd::new(oh, &gfx)) else { return };
     let Some(stats) = stats::Stats::new(hinst.into(), &gfx) else { return };
@@ -219,6 +240,7 @@ unsafe fn thread_main(widget_on: bool, caps_on: bool, others_on: bool, on_click:
         widget,
         osd,
         stats,
+        bin: None,
         gfx,
         capture: Capture::default(),
         theme: Theme::read(),
@@ -233,6 +255,7 @@ unsafe fn thread_main(widget_on: bool, caps_on: bool, others_on: bool, on_click:
     STATE.with(|s| *s.borrow_mut() = Some(st));
     if let Some(sh) = SHARED.get() {
         sh.widget.store(wh.0 as isize, Ordering::Release);
+        sh.bus.store(oh.0 as isize, Ordering::Release);
     }
     with_state(|s| {
         s.widget.idle_ok = s.widget_on;
@@ -264,7 +287,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         // quedará y al soltar se manda una sola orden de seek.
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_xy(lp);
-            if with_state(|s| s.widget.start_drag(x, y)).unwrap_or(false) {
+            if with_state(|s| s.widget.mouse_down(x, y)).unwrap_or(false) {
                 SetCapture(h);
             }
             return LRESULT(0);
@@ -293,7 +316,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             let hit = STATE.with(|s| {
                 s.try_borrow().ok().and_then(|g| {
-                    g.as_ref().map(|st| (st.widget.hit(x), st.source == Source::MusicRG, st.widget.caps))
+                    g.as_ref().map(|st| (st.widget.hit(x, y), st.source == Source::MusicRG, st.widget.caps))
                 })
             });
             let Some((action, own, caps)) = hit else { return LRESULT(0) };
@@ -360,6 +383,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RG | WM_TIMER | WM_INPUT | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
             with_state(|s| s.on_msg(h, m, wp, lp));
         }
+        _ if m == bin::taskbar_created() => {
+            with_state(|s| s.bar_reborn());
+        }
         _ => {}
     }
     // WM_INPUT también necesita DefWindowProc para liberar el bloque de datos.
@@ -371,6 +397,8 @@ struct State {
     widget: Widget,
     osd: Osd,
     stats: stats::Stats,
+    /// No existe hasta que se enciende.
+    bin: Option<bin::Bin>,
     capture: Capture,
     theme: Theme,
     widget_on: bool,
@@ -432,16 +460,16 @@ impl State {
             WM_INPUT => {
                 if self.caps_on && caps_released(lp) {
                     // El estado del conmutador se actualiza justo después.
-                    SetTimer(Some(self.widget.surf.hwnd), T_CAPS, 30, None);
+                    SetTimer(Some(h), T_CAPS, 30, None);
                 }
             }
             WM_MOUSEMOVE if h == self.widget.surf.hwnd => {
                 let (x, y) = mouse_xy(lp);
                 self.widget.move_drag(x, y);
-                if self.widget.hit(x) != self.widget.hit(self.widget.mouse_x) {
+                if self.widget.hit(x, y) != self.widget.hit(self.widget.mouse_x, self.widget.mouse_y) {
                     self.widget.dirty = true;
                 }
-                self.widget.mouse_x = x;
+                (self.widget.mouse_x, self.widget.mouse_y) = (x, y);
                 if !self.widget.hover {
                     self.widget.hover = true;
                     self.widget.dirty = true;
@@ -474,10 +502,32 @@ impl State {
                 self.theme = Theme::read();
                 self.widget.relayout = true;
                 self.stats.refresh(&self.gfx, &self.theme, self.widget_on);
+                if let Some(b) = &mut self.bin {
+                    b.refresh(&self.gfx, &self.theme);
+                }
             }
             _ => {}
         }
         self.widget.pace();
+    }
+
+    /// El Explorador arrancó de nuevo: lo que iba dentro de la barra murió con la
+    /// anterior.
+    unsafe fn bar_reborn(&mut self) {
+        if !IsWindow(Some(self.widget.surf.hwnd)).as_bool() {
+            let Some(h) = widget_window() else { return };
+            if let Some(sh) = SHARED.get() {
+                sh.widget.store(h.0 as isize, Ordering::Release);
+            }
+            hook_wheel(false);
+            let w = &mut self.widget;
+            w.surf.hwnd = h;
+            w.owner = HWND::default();
+            (w.visible, w.hover, w.drag) = (false, false, None);
+            self.refresh();
+            self.widget.pace();
+        }
+        self.stats.bar_reborn(&self.gfx, &self.theme, self.widget_on);
     }
 
     /// Decide qué enseña el widget: MusicRG si está sonando; si no, la otra
@@ -558,6 +608,14 @@ impl State {
                 }
                 Cmd::Style(style) => self.widget.set_style(style),
                 Cmd::Meters(m) => self.stats.set(m, &self.gfx, &self.theme, self.widget_on),
+                Cmd::Bin(on) => {
+                    if on && self.bin.is_none() {
+                        self.bin = GetModuleHandleW(None).ok().and_then(|h| bin::Bin::new(h.into(), &self.gfx));
+                    }
+                    if let Some(b) = &mut self.bin {
+                        b.set(on);
+                    }
+                }
                 Cmd::Accent => {
                     self.theme = Theme::read();
                     self.widget.dirty = true;
@@ -572,6 +630,9 @@ impl State {
         }
         // Por si cambió el acento; si no, no pinta nada.
         self.stats.refresh(&self.gfx, &self.theme, self.widget_on);
+        if let Some(b) = &mut self.bin {
+            b.refresh(&self.gfx, &self.theme);
+        }
     }
 
     unsafe fn set_caps(&mut self, on: bool) {
@@ -585,7 +646,7 @@ impl State {
             usUsagePage: 0x01,
             usUsage: 0x06,
             dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
-            hwndTarget: if on { self.widget.surf.hwnd } else { HWND::default() },
+            hwndTarget: if on { self.osd.surf.hwnd } else { HWND::default() },
         };
         let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
     }
@@ -711,6 +772,8 @@ struct Gfx {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
     ui: HSTRING,
+    /// Líneas de puntas redondas.
+    round: ID2D1StrokeStyle,
 }
 
 impl Gfx {
@@ -732,7 +795,14 @@ impl Gfx {
                 HSTRING::from(b)
             }
         };
-        Some(Self { ui: pick("Segoe UI Variable Text", "Segoe UI"), d2d, dw })
+        let round = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            ..Default::default()
+        };
+        let round = d2d.CreateStrokeStyle(&raw const round, None).ok()?;
+        Some(Self { round, ui: pick("Segoe UI Variable Text", "Segoe UI"), d2d, dw })
     }
 
     unsafe fn layout(
@@ -1050,15 +1120,31 @@ unsafe fn tray_left(tb: &Taskbar) -> i32 {
         .unwrap_or(tb.rect.right - (320.0 * tb.scale) as i32)
 }
 
-/// Vuelve a poner una ventana encima de la barra de tareas.
+/// Mete una ventana dentro de la barra de tareas; desde ahí, su sitio se cuenta
+/// desde la esquina de la barra.
 ///
-/// Ser "propiedad" de la barra no basta: al salir de una pantalla completa,
-/// Explorer sube la barra al frente de las ventanas siempre encima y la
-/// nuestra se queda detrás, invisible, hasta que algo la vuelve a subir.
-unsafe fn raise(hwnd: HWND, taskbar: HWND) {
-    if !above(hwnd, taskbar) {
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+/// Encima, aunque sea "propiedad" de la barra, no basta: con Inicio, Win+Tab o
+/// al pulsar la barra, Windows la sube a una capa a la que una ventana normal no
+/// llega, y la nuestra desaparecía detrás. Dentro va siempre con ella.
+///
+/// Mientras la barra está en esa capa, Windows no deja meter nada en ella:
+/// falla, y quien llama lo repite en su siguiente vuelta.
+unsafe fn embed(hwnd: HWND, bar: HWND) -> bool {
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !WS_POPUP.0 | WS_CHILD.0) as isize);
+    SetParent(hwnd, Some(bar)).is_ok()
+}
+
+/// Delante de lo demás que hay dentro de la barra, si no lo está ya. Lo nuestro
+/// no se pisa entre sí: da igual cuál vaya primero.
+unsafe fn raise(hwnd: HWND) {
+    let mut cur = hwnd;
+    while let Ok(prev) = GetWindow(cur, GW_HWNDPREV) {
+        if GetWindowThreadProcessId(prev, None) != GetCurrentThreadId() {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            return;
+        }
+        cur = prev;
     }
 }
 
@@ -1081,8 +1167,7 @@ unsafe fn fullscreen_busy(taskbar: HWND) -> bool {
     let mut buf = [0u16; 64];
     let n = GetClassNameW(fg, &mut buf).max(0) as usize;
     let class = String::from_utf16_lossy(&buf[..n]);
-    // Escritorio y barras de tareas también "ocupan" el monitor entero.
-    if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+    if crate::screen::shell(&class) {
         return false;
     }
     let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -1170,7 +1255,7 @@ struct Widget {
     /// `col` ya tiene un valor (el primer fotograma no se funde desde negro).
     col_set: bool,
     /// Clásico (barras y acento de Windows) o una de las tarjetas One UI:
-    /// dinámico (cinco olas) o Pro.
+    /// dinámico (un cometa) o Pro.
     style: WidgetStyle,
     /// Giro de rueda con Ctrl aún sin llegar a un clic entero.
     wheel_acc: i32,
@@ -1185,8 +1270,8 @@ struct Widget {
     swell: crate::swell::Swell,
     /// Colores de las olas (`art::swatches`); vacío = acento.
     swatch: Vec<u32>,
-    /// Las cinco olas de Dynamic.
-    waves: crate::waves::Waves,
+    /// El cometa de Dynamic.
+    comet: crate::comet::Comet,
     gain: crate::bars::Gain,
     /// Alto de las olas: 0 en pausa, 1 sonando (con fundido).
     amp: f32,
@@ -1195,8 +1280,10 @@ struct Widget {
     t_at: Instant,
     /// Ratón sobre el widget (x en píxeles), o -1 fuera.
     mouse_x: f32,
+    mouse_y: f32,
     /// Tras pulsar un botón, el widget no se esconde hasta entonces.
     held_until: Option<Instant>,
+    buttons: Buttons,
     /// Qué deja hacer lo que suena (botón "siguiente", línea de tiempo).
     caps: media::Caps,
     /// Arrastrando la línea de tiempo: fracción (0-1) donde quedaría.
@@ -1290,13 +1377,15 @@ impl Widget {
             press: None,
             swell: crate::swell::Swell::default(),
             swatch: Vec::new(),
-            waves: crate::waves::Waves::default(),
+            comet: crate::comet::Comet::default(),
             gain: crate::bars::Gain::default(),
             amp: 0.0,
             t_pos: 0.0,
             t_at: Instant::now(),
             mouse_x: -1.0,
+            mouse_y: 0.0,
             held_until: None,
+            buttons: Buttons::default(),
             caps: media::Caps::default(),
             drag: None,
             round: gfx
@@ -1392,7 +1481,7 @@ impl Widget {
             self.t_at = now;
         }
         if np.title != self.np.title {
-            self.waves.song(&np.title);
+            self.comet.song(&np.title);
         }
         if np.title != self.np.title || np.artist != self.np.artist {
             self.title = None;
@@ -1531,17 +1620,20 @@ impl Widget {
             // Iconos centrados: hueco libre a la izquierda.
             tb.rect.left + (left_offset() * s) as i32
         };
-        changed |= (w, h) != (self.surf.w, self.surf.h) || (x, tb.rect.top) != self.pos;
+        let pos = (x - tb.rect.left, 0);
+        changed |= (w, h) != (self.surf.w, self.surf.h) || pos != self.pos;
         self.surf.resize(w, h);
-        self.pos = (x, tb.rect.top);
+        self.pos = pos;
         if self.owner != tb.hwnd {
-            // Ventana "propiedad" de la barra de tareas: se queda siempre
-            // encima de ella, y si un juego tapa la barra, tapa también esto.
-            SetWindowLongPtrW(self.surf.hwnd, GWLP_HWNDPARENT, tb.hwnd.0 as isize);
+            if !embed(self.surf.hwnd, tb.hwnd) {
+                self.blocked = true;
+                return false;
+            }
             self.owner = tb.hwnd;
+            changed = true;
         }
         if !self.blocked && IsWindowVisible(self.surf.hwnd).as_bool() {
-            raise(self.surf.hwnd, tb.hwnd);
+            raise(self.surf.hwnd);
         }
         self.relayout = false;
         // Solo se repinta si algo cambió: con la barra quieta, cero trabajo.
@@ -1644,6 +1736,11 @@ impl Widget {
         }
         if self.card() && !self.idle {
             self.animate_waves(dt);
+            let over = if self.hover { self.hit(self.mouse_x, self.mouse_y) } else { Action::Open };
+            let over = [over == Action::Toggle, over == Action::Next && self.caps.next];
+            if self.buttons.step(dt, self.hover || self.drag.is_some(), over, self.np.playing) {
+                self.dirty = true;
+            }
             // Sonando, la tarjeta se mueve siempre (olas y progreso).
             if self.np.playing || self.amp > 0.01 || self.marquee {
                 self.dirty = true;
@@ -1664,9 +1761,7 @@ impl Widget {
         self.surf.present(self.pos.0, self.pos.1, self.alpha);
         if !IsWindowVisible(self.surf.hwnd).as_bool() {
             let _ = ShowWindow(self.surf.hwnd, SW_SHOWNOACTIVATE);
-            if !self.owner.is_invalid() {
-                raise(self.surf.hwnd, self.owner);
-            }
+            raise(self.surf.hwnd);
         }
         false
     }
@@ -1955,17 +2050,18 @@ impl Widget {
         self.amp += (if playing { 1.0 } else { 0.0 } - self.amp) * (dt * 3.0).min(1.0);
         let loud = self.bars.iter().copied().fold(0.0, f32::max).min(1.0);
         self.swell.step(dt, if playing { loud } else { 0.0 }, playing);
-        self.waves.step(dt, &self.bars, playing);
+        self.comet.step(dt, &self.bars, playing);
     }
 
     /// Qué hay bajo `x`: uno de los botones o, si no, abrir MusicRG.
-    fn hit(&self, x: f32) -> Action {
+    fn hit(&self, x: f32, y: f32) -> Action {
         if self.idle || !self.card() || x < 0.0 {
             return Action::Open;
         }
-        let l = card_layout(self.scale);
+        let l = card_layout(self.scale, self.surf.h as f32);
         for (cx, a) in l.buttons.iter().zip([Action::Toggle, Action::Next]) {
-            if (x - cx).abs() <= l.btn_r {
+            // Más abajo está la línea de tiempo.
+            if (x - cx).abs() <= l.btn_r && y <= l.btn_y + l.btn_r {
                 return a;
             }
         }
@@ -1983,7 +2079,7 @@ impl Widget {
             return None;
         }
         let s = self.scale;
-        let l = card_layout(s);
+        let l = card_layout(s, self.surf.h as f32);
         let base = f32::midpoint(self.surf.h as f32, CARD_H * s) - 9.0 * s;
         let r = 4.5 * s;
         let zone = SeekZone { x0: l.x0 + r, x1: l.x1 - r, base, reach: 8.0 * s };
@@ -2004,7 +2100,7 @@ impl Widget {
             return;
         }
         let s = self.scale;
-        let l = card_layout(s);
+        let l = card_layout(s, self.surf.h as f32);
         let r = 4.5 * s;
         self.drag = Some(SeekZone::clamp_x(l.x0 + r, l.x1 - r, x));
         self.dirty = true;
@@ -2029,8 +2125,8 @@ impl Widget {
     }
 
     /// Estilo dinámico (One UI 9) sobre fondo transparente: carátula,
-    /// "Título · Artista", progreso con cinco olas de colores de la carátula
-    /// y botones redondos.
+    /// "Título · Artista", progreso con el cometa (o las olas de Pro) y
+    /// botones que solo salen con el ratón encima.
     #[allow(clippy::too_many_lines)]
     unsafe fn draw_card(&self, gfx: &Gfx, theme: &Theme) {
         let fg = theme.fg();
@@ -2038,7 +2134,7 @@ impl Widget {
         let (w, h) = (self.surf.w as f32, self.surf.h as f32);
         let rt = &self.surf.rt;
         let brush = &self.surf.brush;
-        let l = card_layout(s);
+        let l = card_layout(s, h);
         rt.BeginDraw();
         rt.Clear(Some(&rgba(0, 1.0 / 255.0)));
         let c0 = self.col;
@@ -2067,16 +2163,30 @@ impl Widget {
         // "Título · Artista" (o el volumen, recién girada la rueda)
         let ty = ct + 4.0 * s;
         let vol = self.vol_fade();
+        let text_r = l.x1 - (l.x1 - l.buttons[0] + 14.0 * s) * self.buttons.show;
         if vol.1 > 0.0 {
-            self.draw_volume(gfx, (l.x0, l.x1), ty + 9.0 * s, fg, vol);
-        } else if self.marquee {
-            // No cabe: corre a la izquierda en bucle, con los bordes fundidos.
+            self.draw_volume(gfx, (l.x0, text_r), ty + 9.0 * s, fg, vol);
+        } else {
+            // Si no cabe, corre a la izquierda en bucle. Con los botones
+            // fuera, el texto se funde antes de llegar a ellos.
             let total = self.card_text_w();
-            let (off, period) = marquee_offset(self.marquee_at.elapsed().as_secs_f32(), total, s);
-            let bounds = D2D_RECT_F { left: l.x0, top: ty - 2.0 * s, right: l.x1, bottom: ty + 20.0 * s };
+            let (off, period) = if self.marquee {
+                marquee_offset(self.marquee_at.elapsed().as_secs_f32(), total, s)
+            } else {
+                (0.0, 0.0)
+            };
+            let draw = || {
+                self.draw_card_text(fg, l.x0 - off, ty);
+                if self.marquee {
+                    self.draw_card_text(fg, l.x0 - off + period, ty);
+                }
+            };
+            let bounds = D2D_RECT_F { left: l.x0, top: ty - 2.0 * s, right: text_r, bottom: ty + 20.0 * s };
             let layer = rt.CreateLayer(None).ok();
-            let mask = fade_mask(rt, l.x0, l.x1, s);
-            if let (Some(layer), Some(mask)) = (&layer, mask) {
+            let mask = fade_mask(rt, l.x0, text_r, s, self.marquee);
+            if l.x0 + total <= text_r {
+                draw();
+            } else if let (Some(layer), Some(mask)) = (&layer, mask) {
                 let params = D2D1_LAYER_PARAMETERS {
                     contentBounds: bounds,
                     geometricMask: std::mem::ManuallyDrop::new(None),
@@ -2087,18 +2197,14 @@ impl Widget {
                     layerOptions: D2D1_LAYER_OPTIONS_NONE,
                 };
                 rt.PushLayer(&raw const params, layer);
-                self.draw_card_text(fg, l.x0 - off, ty);
-                self.draw_card_text(fg, l.x0 - off + period, ty);
+                draw();
                 rt.PopLayer();
                 drop(std::mem::ManuallyDrop::into_inner(params.opacityBrush));
             } else {
                 rt.PushAxisAlignedClip(&raw const bounds, D2D1_ANTIALIAS_MODE_ALIASED);
-                self.draw_card_text(fg, l.x0 - off, ty);
-                self.draw_card_text(fg, l.x0 - off + period, ty);
+                draw();
                 rt.PopAxisAlignedClip();
             }
-        } else {
-            self.draw_card_text(fg, l.x0, ty);
         }
 
         // Progreso
@@ -2109,13 +2215,14 @@ impl Widget {
         // El principal es siempre el acento; los demás, de la carátula solo si
         // el acento es el de la canción.
         let pal: Vec<D2D1_COLOR_F> = if self.swatch.is_empty() || !Accent::from_cover() {
-            let cream = mix(c0, rgba(0x00ff_ffff, 1.0), 0.75);
-            vec![c0, mix(c0, rgba(0x00ff_ffff, 1.0), 0.3), c0, mix(c0, rgba(0, 1.0), 0.2), cream]
+            crate::comet::kin(c0)
         } else {
             std::iter::once(c0).chain(self.swatch.iter().skip(1).map(|&c| rgba(c, 1.0))).collect()
         };
-        // El halo de lo escuchado, debajo de todo; el punto va sin halo.
-        self.surf.halo(&rrect(l.x0, base - 2.0 * s, xt.max(l.x0 + 4.0 * s), base + 2.0 * s, 2.0 * s), pal[0], 1.0, s);
+        // El halo de lo escuchado, debajo de todo; flojo bajo el cometa, que
+        // ya brilla.
+        let halo = if self.style == WidgetStyle::Dynamic { 0.45 } else { 1.0 };
+        self.surf.halo(&rrect(l.x0, base - 2.0 * s, xt.max(l.x0 + 4.0 * s), base + 2.0 * s, 2.0 * s), pal[0], halo, s);
         if self.style == WidgetStyle::V2 {
             let max_h = (base - (ct + 19.0 * s)).max(6.0 * s);
             self.draw_swell(gfx, fg, (l.x0, xt, l.x1), (base, max_h), frac.is_some(), pal[0]);
@@ -2125,61 +2232,17 @@ impl Widget {
                 brush.SetColor(&rgba(fg, 0.28));
                 rt.DrawLine(Vector2 { X: xt + r, Y: base }, Vector2 { X: l.x1, Y: base }, brush, 2.0 * s, round);
             }
-            // Las olas: anchas, bajas y translúcidas, superpuestas, la más alta
-            // detrás, desde el principio de la barra; cada una se aclara hacia arriba.
-            let span = xt - l.x0;
-            if self.amp > 0.01 && span > 12.0 * s {
-                let max_h = (base - (ct + 19.0 * s)).max(6.0 * s) * 0.9;
-                let step = 1.0 * s;
-                for i in 0..crate::waves::COUNT {
-                    let hh = self.amp * self.waves.crest(i) * max_h;
-                    let mut pts = vec![Vector2 { X: l.x0, Y: base }];
-                    let mut x = l.x0;
-                    loop {
-                        let up = self.amp * max_h * self.waves.height(i, (x - l.x0) / s, span / s);
-                        pts.push(Vector2 { X: x, Y: base - up });
-                        if x >= xt {
-                            break;
-                        }
-                        x = (x + step).min(xt);
-                    }
-                    if let Some(geo) = poly(gfx, &pts) {
-                        let c = pal[i % pal.len()];
-                        let stops = [
-                            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { a: 0.5, ..c } },
-                            D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { a: 0.9, ..c } },
-                        ];
-                        let grad = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|coll| {
-                            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                                startPoint: Vector2 { X: 0.0, Y: base - hh },
-                                endPoint: Vector2 { X: 0.0, Y: base },
-                            };
-                            rt.CreateLinearGradientBrush(&raw const props, None, &coll)
-                        });
-                        if let Ok(g) = grad {
-                            rt.FillGeometry(&geo, &g, None);
-                        } else {
-                            brush.SetColor(&D2D1_COLOR_F { a: 0.8, ..c });
-                            rt.FillGeometry(&geo, brush, None);
-                        }
-                    }
-                }
-            }
-            // La base: gruesa desde el principio, del color principal.
-            let band = [
-                Vector2 { X: l.x0, Y: base - 1.4 * s },
-                Vector2 { X: xt, Y: base - 2.2 * s },
-                Vector2 { X: xt, Y: base + 2.2 * s },
-                Vector2 { X: l.x0, Y: base + 1.4 * s },
-            ];
-            if let Some(geo) = poly(gfx, &band) {
-                brush.SetColor(&raw const pal[0]);
-                rt.FillGeometry(&geo, brush, None);
+            // La estela del cometa, alrededor de la línea, y su cabeza latiendo.
+            let beat = self.comet.beat() * self.amp;
+            let dark = fg == 0x00ff_ffff;
+            self.comet.draw(&gfx.d2d, rt, (l.x0, xt, base), (s, COMET_REACH * s, self.amp), &pal, dark);
+            if frac.is_some() {
+                self.surf.glow(xt, base, (9.0 + 4.0 * beat) * s, pal[0], 0.3 + 0.35 * beat);
             }
             // El punto: del color principal, sin anillo; solo un filo muy fino
             // para que no se pierda sobre fondos del mismo color.
             if frac.is_some() {
-                let e = D2D1_ELLIPSE { point: Vector2 { X: xt, Y: base }, radiusX: 4.5 * s, radiusY: 4.5 * s };
+                let e = D2D1_ELLIPSE { point: Vector2 { X: xt, Y: base }, radiusX: r * (0.9 + 0.25 * beat), radiusY: r * (0.9 + 0.25 * beat) };
                 brush.SetColor(&raw const pal[0]);
                 rt.FillEllipse(&raw const e, brush);
                 brush.SetColor(&rgba(0x00ff_ffff, 0.35));
@@ -2187,31 +2250,7 @@ impl Widget {
             }
         }
 
-        // Botones: play/pausa suelto y siguiente en un círculo tenue.
-        let hovered = self.hit(self.mouse_x);
-        let cy = h / 2.0;
-        for (&bx, act) in l.buttons.iter().zip([Action::Toggle, Action::Next]) {
-            // "Siguiente" sin permiso de la app: atenuado y sin reacción al ratón.
-            let enabled = act != Action::Next || self.caps.next;
-            let over = hovered == act && self.hover && enabled;
-            let disc = match (act, over) {
-                (_, true) => 0.16,
-                (Action::Next, false) => 0.09,
-                _ => 0.0,
-            };
-            if disc > 0.0 {
-                let e = D2D1_ELLIPSE { point: Vector2 { X: bx, Y: cy }, radiusX: l.btn_r, radiusY: l.btn_r };
-                brush.SetColor(&rgba(fg, if enabled { disc } else { disc * 0.5 }));
-                rt.FillEllipse(&raw const e, brush);
-            }
-            let alpha = match (enabled, over) {
-                (false, _) => 0.32,
-                (true, true) => 1.0,
-                (true, false) => 0.85,
-            };
-            brush.SetColor(&rgba(fg, alpha));
-            self.draw_icon(gfx, act, bx, cy, s);
-        }
+        self.draw_buttons(gfx, fg, &l, base);
         let _ = rt.EndDraw(None, None);
     }
 
@@ -2292,45 +2331,155 @@ impl Widget {
         }
     }
 
-    /// Icono de un botón (play/pausa, anterior, siguiente) centrado en
-    /// (`bx`, `cy`), del color que ya tenga el pincel; `u` es la escala.
-    unsafe fn draw_icon(&self, gfx: &Gfx, act: Action, bx: f32, cy: f32, u: f32) {
-        let rt = &self.surf.rt;
+    /// Botón del ratón abajo: empieza a arrastrar la línea de tiempo (`true`)
+    /// o hunde el botón que haya debajo.
+    fn mouse_down(&mut self, x: f32, y: f32) -> bool {
+        if self.start_drag(x, y) {
+            return true;
+        }
+        let act = self.hit(x, y);
+        if act != Action::Next || self.caps.next {
+            self.buttons.press(act);
+        }
+        false
+    }
+
+    /// Botones de la tarjeta: en reposo no están. Con el ratón encima, un
+    /// trozo de la línea de tiempo se despega, sube y se dobla hasta dibujar
+    /// los iconos, a trazo fino, sin fondo ni color.
+    unsafe fn draw_buttons(&self, gfx: &Gfx, fg: u32, l: &CardLayout, base: f32) {
+        let b = &self.buttons;
+        if b.show < 0.01 {
+            return;
+        }
+        let s = self.scale;
         let brush = &self.surf.brush;
-        match act {
-            Action::Toggle if self.np.playing => {
-                for dx in [-3.2, 1.2] {
-                    let b = rrect(bx + dx * u, cy - 5.5 * u, bx + (dx + 2.0) * u, cy + 5.5 * u, 1.0 * u);
-                    rt.FillRoundedRectangle(&raw const b, brush);
+        let next = next_glyph(b.skip.map_or(0.0, |t| t / SKIP), b.hot[1]);
+        let icons = [(play_glyph(b.play), [1.0, 1.0], true), (next.0, next.1, self.caps.next)];
+        for (i, (lines, alphas, enabled)) in icons.into_iter().enumerate() {
+            let ink = if enabled { 0.62 + 0.38 * b.hot[i] } else { 0.25 };
+            let k = 1.0 + 0.12 * b.hot[i] - 0.2 * b.down[i];
+            for (line, alpha) in lines.into_iter().zip(alphas) {
+                let mut n = 0.0;
+                let pts = line.map(|(x, y)| {
+                    // Cada punto sale un poco después que el anterior, y
+                    // "siguiente" detrás de play: la línea se va doblando.
+                    let late = 0.14 * n + 0.12 * i as f32;
+                    let up = smoothstep(late, late + 0.6, b.show);
+                    let flat = l.buttons[i] + (n - 1.0) * 6.0 * s;
+                    n += 1.0;
+                    let (tx, ty) = (l.buttons[i] + x * s * k, l.btn_y + y * s * k);
+                    Vector2 { X: flat + (tx - flat) * up, Y: base + (ty - base) * up }
+                });
+                brush.SetColor(&rgba(fg, ink * alpha * (b.show * 2.5).min(1.0)));
+                if let Some(g) = open_line(gfx, &pts) {
+                    self.surf.rt.DrawGeometry(&g, brush, 1.6 * s, self.round.as_ref());
                 }
-            }
-            Action::Toggle => {
-                let tri = [
-                    Vector2 { X: bx - 3.5 * u, Y: cy - 6.0 * u },
-                    Vector2 { X: bx + 5.5 * u, Y: cy },
-                    Vector2 { X: bx - 3.5 * u, Y: cy + 6.0 * u },
-                ];
-                if let Some(g) = poly(gfx, &tri) {
-                    rt.FillGeometry(&g, brush, None);
-                }
-            }
-            _ => {
-                // Siguiente; el anterior es el mismo, dado la vuelta.
-                let d = if act == Action::Next { 1.0 } else { -1.0 };
-                let tri = [
-                    Vector2 { X: bx - 3.5 * u * d, Y: cy - 4.0 * u },
-                    Vector2 { X: bx + 2.0 * u * d, Y: cy },
-                    Vector2 { X: bx - 3.5 * u * d, Y: cy + 4.0 * u },
-                ];
-                if let Some(g) = poly(gfx, &tri) {
-                    rt.FillGeometry(&g, brush, None);
-                }
-                let (x0, x1) = if d > 0.0 { (bx + 2.4 * u, bx + 3.8 * u) } else { (bx - 3.8 * u, bx - 2.4 * u) };
-                let bar = rrect(x0, cy - 4.0 * u, x1, cy + 4.0 * u, 0.7 * u);
-                rt.FillRoundedRectangle(&raw const bar, brush);
             }
         }
     }
+}
+
+/// Lo que tarda la flecha de "siguiente" en pasar al pulsarla (s).
+const SKIP: f32 = 0.36;
+
+/// Tres puntos, en DIP desde el centro del botón.
+type Stroke = [(f32, f32); 3];
+
+/// Animación de los botones de la tarjeta: [play/pausa, siguiente].
+#[derive(Default)]
+struct Buttons {
+    /// Fuera de la línea: 0 en reposo, 1 con el ratón en el widget.
+    show: f32,
+    /// Ratón encima de cada uno (0-1).
+    hot: [f32; 2],
+    /// Recién pulsado: 1 al bajar el ratón y vuelve solo.
+    down: [f32; 2],
+    /// Icono: pausa (0) o play (1).
+    play: f32,
+    /// Desde que se pulsó "siguiente" (s).
+    skip: Option<f32>,
+}
+
+impl Buttons {
+    /// Avanza `dt` segundos; `true` si algo se movió. `show`: ratón en el
+    /// widget; `over`: en cada botón.
+    fn step(&mut self, dt: f32, show: bool, over: [bool; 2], playing: bool) -> bool {
+        let mut moved = false;
+        let mut to = |v: &mut f32, on: bool, tau: f32| {
+            let goal = if on { 1.0 } else { 0.0 };
+            if (*v - goal).abs() > f32::EPSILON {
+                *v += (goal - *v) * (1.0 - (-dt / tau).exp());
+                if (*v - goal).abs() < 0.004 {
+                    *v = goal;
+                }
+                moved = true;
+            }
+        };
+        to(&mut self.show, show, 0.11);
+        for (hot, over) in self.hot.iter_mut().zip(over) {
+            to(hot, over, 0.05);
+        }
+        for down in &mut self.down {
+            to(down, false, 0.09);
+        }
+        to(&mut self.play, !playing, 0.08);
+        if let Some(t) = self.skip {
+            self.skip = Some(t + dt).filter(|t| *t < SKIP);
+            moved = true;
+        }
+        moved
+    }
+
+    fn press(&mut self, act: Action) {
+        match act {
+            Action::Toggle => self.down[0] = 1.0,
+            Action::Next => {
+                self.down[1] = 1.0;
+                self.skip = Some(0.0);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pausa (`play` 0) y play (1) con los mismos dos trazos: la barra derecha se
+/// dobla hasta ser la punta del triángulo.
+fn play_glyph(play: f32) -> [Stroke; 2] {
+    const PAUSE: [Stroke; 2] = [[(-2.7, -4.6), (-2.7, 0.0), (-2.7, 4.6)], [(2.7, -4.6), (2.7, 0.0), (2.7, 4.6)]];
+    const PLAY: [Stroke; 2] = [[(-3.0, -4.8), (-3.0, 0.0), (-3.0, 4.8)], [(-3.0, -4.8), (4.8, 0.0), (-3.0, 4.8)]];
+    std::array::from_fn(|l| {
+        std::array::from_fn(|i| {
+            let (a, b) = (PAUSE[l][i], PLAY[l][i]);
+            (a.0 + (b.0 - a.0) * play, a.1 + (b.1 - a.1) * play)
+        })
+    })
+}
+
+/// Siguiente: una flecha abierta contra un tope, con la opacidad de cada
+/// trazo. Pulsado (`run`, 0-1), la flecha cruza el tope y entra otra por
+/// detrás; `hot`: ratón encima.
+fn next_glyph(run: f32, hot: f32) -> ([Stroke; 2], [f32; 2]) {
+    let (dx, alpha) = if run < 0.5 {
+        (12.0 * run, 1.0 - 2.0 * run)
+    } else {
+        (12.0 * (run - 1.0), 2.0 * run - 1.0)
+    };
+    let x = dx + 0.8 * hot;
+    let arrow = [(x - 3.8, -4.2), (x + 0.8, 0.0), (x - 3.8, 4.2)];
+    ([arrow, [(4.2, -4.2), (4.2, 0.0), (4.2, 4.2)]], [alpha, 1.0])
+}
+
+/// Línea abierta por varios puntos.
+unsafe fn open_line(gfx: &Gfx, pts: &[Vector2]) -> Option<ID2D1PathGeometry> {
+    let (first, rest) = pts.split_first()?;
+    let geo = gfx.d2d.CreatePathGeometry().ok()?;
+    let sink = geo.Open().ok()?;
+    sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.AddLines(rest);
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    sink.Close().ok()?;
+    Some(geo)
 }
 
 /// Medidas de la tarjeta del estilo dinámico (en píxeles, ya escaladas).
@@ -2340,7 +2489,9 @@ struct CardLayout {
     /// Columna del texto y del progreso.
     x0: f32,
     x1: f32,
+    /// Botones, sobre el final de la línea: centros, alto y radio.
     buttons: [f32; 2],
+    btn_y: f32,
     btn_r: f32,
 }
 
@@ -2373,18 +2524,22 @@ impl SeekZone {
 
 const CARD_H: f32 = 44.0;
 const CARD_ART: f32 = 30.0;
+/// Lo que se aparta de la línea la estela de Dynamic: cabe entre el texto y
+/// el borde de abajo de la tarjeta.
+const COMET_REACH: f32 = 9.5;
 /// Lo que queda para el texto y el progreso: la tarjeta mide lo mismo que el
 /// mezclador que se abre encima (`mixer::W`).
-const CARD_COL: f32 = crate::mixer::W - (3.0 + 6.0 + CARD_ART + 10.0) - (24.0 + 30.0 + 13.0 + 8.0 + 3.0);
+const CARD_COL: f32 = crate::mixer::W - (3.0 + 6.0 + CARD_ART + 10.0) - (9.0 + 3.0);
 
-fn card_layout(s: f32) -> CardLayout {
+fn card_layout(s: f32, h: f32) -> CardLayout {
     let margin = 3.0 * s;
     let art_x = margin + 6.0 * s;
     let x0 = art_x + CARD_ART * s + 10.0 * s;
     let x1 = x0 + CARD_COL * s;
-    let b0 = x1 + 24.0 * s;
-    let buttons = [b0, b0 + 30.0 * s];
-    CardLayout { margin, art_x, x0, x1, buttons, btn_r: 13.0 * s }
+    let next = x1 - 8.0 * s;
+    let buttons = [next - 26.0 * s, next];
+    let btn_y = (h - CARD_H * s) / 2.0 + 13.0 * s;
+    CardLayout { margin, art_x, x0, x1, buttons, btn_y, btn_r: 13.0 * s }
 }
 
 /// Texto que corre: se queda quieto un momento al principio de cada vuelta
@@ -2399,12 +2554,13 @@ fn marquee_offset(t: f32, total: f32, s: f32) -> (f32, f32) {
     (if u < HOLD { 0.0 } else { (u - HOLD) * SPEED * s }, period)
 }
 
-/// Pincel de opacidad que funde los bordes del texto que corre.
-unsafe fn fade_mask(rt: &ID2D1DCRenderTarget, x0: f32, x1: f32, s: f32) -> Option<ID2D1Brush> {
+/// Pincel de opacidad que funde los bordes del texto; `left`: también el
+/// izquierdo (texto que corre).
+unsafe fn fade_mask(rt: &ID2D1DCRenderTarget, x0: f32, x1: f32, s: f32, left: bool) -> Option<ID2D1Brush> {
     let edge = (12.0 * s / (x1 - x0)).clamp(0.0, 0.4);
     let c = |a: f32| D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a };
     let stops = [
-        D2D1_GRADIENT_STOP { position: 0.0, color: c(0.0) },
+        D2D1_GRADIENT_STOP { position: 0.0, color: c(if left { 0.0 } else { 1.0 }) },
         D2D1_GRADIENT_STOP { position: edge, color: c(1.0) },
         D2D1_GRADIENT_STOP { position: 1.0 - edge, color: c(1.0) },
         D2D1_GRADIENT_STOP { position: 1.0, color: c(0.0) },
@@ -2827,6 +2983,27 @@ mod shots {
     use super::*;
 
     #[test]
+    fn next_arrow_ends_where_it_started() {
+        assert_eq!(next_glyph(0.0, 0.0), next_glyph(1.0, 0.0));
+    }
+
+    #[test]
+    fn buttons_hide_and_settle_after_a_click() {
+        let mut b = Buttons::default();
+        assert!(!b.step(0.016, false, [false; 2], true), "quietos no repintan");
+        b.press(Action::Next);
+        assert!(b.step(0.016, true, [false, true], false) && b.skip.is_some());
+        for _ in 0..90 {
+            b.step(0.016, true, [false, true], false);
+        }
+        assert!(b.skip.is_none() && b.down[1] < 1e-6 && b.hot[1] > 0.999 && b.play > 0.999 && b.show > 0.999);
+        for _ in 0..90 {
+            b.step(0.016, false, [false; 2], false);
+        }
+        assert!(b.show < 1e-6 && !b.step(0.016, false, [false; 2], false));
+    }
+
+    #[test]
     fn press_starts_and_ends_at_rest_and_passes_through_the_logo() {
         for t in [0.0, PRESS - 0.001, PRESS, 5.0, -1.0] {
             let p = PressPose::at(t);
@@ -2871,7 +3048,7 @@ mod shots {
                     dur: 200.0,
                     ..Default::default()
                 };
-                w.waves.song("Song title");
+                w.comet.song("Song title");
                 w.t_pos = 140.0;
                 w.t_at = Instant::now();
                 // Una carátula inventada: morado, rosa y azul.

@@ -129,7 +129,7 @@ fn span(all: &[(String, i32, i32)], tray: i32) -> Option<Icons> {
 
 /// Reparte pastillas de anchos `w`, en orden, entre el hueco de la derecha y el
 /// de la izquierda. Devuelve cuántas van a la izquierda y cuántas detrás de
-/// esas a la derecha; si no caben todas, sobran las del medio.
+/// esas a la derecha; si no caben todas, sobran las últimas.
 ///
 /// A la derecha van todas las que quepan (su sitio de siempre), empezando por
 /// la última; las primeras pasan a la izquierda.
@@ -142,9 +142,15 @@ pub(super) fn split(w: &[f32], gap: f32, left: f32, right: f32) -> (usize, usize
         })
         .count()
     };
-    let r = fit(&mut w.iter().rev(), right);
-    let l = fit(&mut w[..w.len() - r].iter(), left);
-    (l, r)
+    // Se quitan de derecha a izquierda hasta que quepan todas las que quedan.
+    (0..=w.len())
+        .rev()
+        .find_map(|n| {
+            let r = fit(&mut w[..n].iter().rev(), right);
+            let l = fit(&mut w[..n - r].iter(), left);
+            (l + r == n).then_some((l, r))
+        })
+        .unwrap_or((0, 0))
 }
 
 #[cfg(test)]
@@ -163,8 +169,12 @@ mod tests {
         assert_eq!(split(&ALL, 6.0, 300.0, 200.0), (2, 2));
         // Sin sitio a la derecha: las que quepan a la izquierda.
         assert_eq!(split(&ALL, 6.0, 300.0, -20.0), (2, 0));
-        // Sin sitio para todas: se esconde lo que no cabe, no se pisa nada.
-        assert_eq!(split(&ALL, 6.0, 140.0, 130.0), (1, 1));
+        // Sin sitio para todas: se esconden de derecha a izquierda (disco, otros
+        // discos, RAM, CPU), aunque la última cupiera sola.
+        assert_eq!(split(&ALL, 6.0, 140.0, 180.0), (1, 2));
+        assert_eq!(split(&ALL, 6.0, 140.0, 140.0), (1, 1));
+        assert_eq!(split(&ALL, 6.0, 140.0, 130.0), (1, 0));
+        assert_eq!(split(&ALL, 6.0, 0.0, 132.0), (0, 1));
         assert_eq!(split(&ALL, 6.0, -5.0, 0.0), (0, 0));
         assert_eq!(split(&[], 6.0, 100.0, 100.0), (0, 0));
     }

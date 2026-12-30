@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "musicrg"
-version = "4.3.2"
+version = "4.4.0"
 dependencies = [
  "memchr",
  "resvg",
